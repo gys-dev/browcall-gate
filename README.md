@@ -237,7 +237,7 @@ Create an `mcp-config.json` file in the root directory (see [`mcp-config.sample.
 - **Description**: Anthropic Messages API specification for Claude Code CLI integration (`ANTHROPIC_BASE_URL=http://localhost:8766`).
 
 ### Live SSE Streaming
-- **Endpoint**: `GET /sse` or `POST /sse` (Port `8766`)
+- **Endpoint**: `GET /sse`, `GET /v1/sse`, `POST /sse`, or `POST /v1/sse` (Port `8766`)
 - **Description**: Real-time live rendering streaming deltas via Server-Sent Events.
 
 ### MCP Gateway
