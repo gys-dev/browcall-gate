@@ -19,11 +19,11 @@ GPT Inner Call is a monorepo project designed to bridge the gap between AI chat 
 </p>
 
 <p align="center">
-  <a href="https://www.youtube.com/watch?v=3_XAaAYL2-U" target="_blank">
-    <img src="https://img.youtube.com/vi/3_XAaAYL2-U/hqdefault.jpg" alt="Watch Browcall Demo Video" width="80%" />
+  <a href="https://www.youtube.com/watch?v=c4C3Qn_EQyw" target="_blank">
+    <img src="https://img.youtube.com/vi/c4C3Qn_EQyw/hqdefault.jpg" alt="Watch Browcall Demo Video" width="80%" />
   </a>
   <br/>
-  <a href="https://www.youtube.com/watch?v=3_XAaAYL2-U">▶️ <b>Watch Demo Video on YouTube</b></a>
+  <a href="https://www.youtube.com/watch?v=c4C3Qn_EQyw">▶️ <b>Watch Demo Video on YouTube</b></a>
 </p>
 
 ---
