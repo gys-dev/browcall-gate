@@ -70,8 +70,8 @@ USAGE:
 | `start [services...]` | Start specified backend components or all if none given (`gpt-auto-api`, `mcp-gateway`, `local-mcp-bridge`). |
 | `interactive` | Launch interactive wizard to configure project directories and component ports. |
 | `generate-config` | Build `mcp-config.json` from template for a target project directory. |
-| `status` | View running PID and build status of all backend components. |
-| `kill` / `stop` | Automatically terminate previous running Browcall instances and release bound ports. |
+| `status` | View running PID and build status of all backend components (`--json` supported). |
+| `kill` / `stop` | Terminate running Browcall instances and release bound ports (or target `--api`, `--gateway`, `--bridge --config <path>`). |
 | `help` | Display CLI help menu. |
 
 ---
@@ -84,15 +84,23 @@ USAGE:
 | `--api` | N/A | N/A | Launch `gpt-auto-api` service only. |
 | `--gateway` | N/A | N/A | Launch `mcp-gateway` service only. |
 | `--bridge` | N/A | N/A | Launch `local-mcp-bridge` service only. |
+| `--no-kill-others` | N/A | N/A | Keep sibling services and existing `mcp-config.json` intact; propagate single-child exit code (used by `launchd` / `systemd` / `desktop-app`). |
 | `--project-dir` | `<path>` | `process.cwd()` | Target execution directory for filesystem MCP tools. |
+| `--config` | `<path>` | `<project-dir>/mcp-config.json` | Explicit path to `mcp-config.json` for `local-mcp-bridge`. |
+| `--workspace-id` | `<id>` | Derived from folder | Override `workspaceId` for `local-mcp-bridge`. |
+| `--bridge-id` | `<id>` | Derived from folder | Override `bridgeId` for `local-mcp-bridge`. |
+| `--client-name` | `<name>` | `<workspaceId> Bridge` | Override `clientName` when generating `mcp-config.json`. |
+| `--gateway-url` | `<url>` | `ws://localhost:8768` | Override Gateway WebSocket URL for `local-mcp-bridge`. |
 | `--port-api` | `<port>` | `8766` | Set HTTP API port for `gpt-auto-api`. |
 | `--port-api-ws` | `<port>` | `8765` | Set Browser Extension WebSocket port for `gpt-auto-api`. |
 | `--port-gateway` | `<port>` | `8767` | Set HTTP endpoint port for `mcp-gateway`. |
 | `--port-ws` | `<port>` | `8768` | Set WebSocket router port for `mcp-gateway` & bridge target. |
-| `--ngrok` | N/A | N/A | Expose MCP Gateway via public ngrok HTTPS tunnel for online MCP importing. |
+| `--ngrok` | N/A | Enabled | Expose MCP Gateway via public ngrok HTTPS tunnel (enabled by default when starting `mcp-gateway`). |
+| `--no-ngrok` | N/A | N/A | Disable ngrok tunnel when starting `mcp-gateway`. |
 | `--ngrok-authtoken` | `<token>` | N/A | Optional ngrok authtoken. |
 | `--generate-config` | N/A | N/A | Auto-generate `mcp-config.json` inside `--project-dir`. |
 | `--env-file` | `<path>` | N/A | Path to custom `.env` file to load environment variables from. |
+| `--json` | N/A | N/A | Output JSON from `status` command. |
 
 ---
 
@@ -142,7 +150,7 @@ claude
 - **Gateway WebSocket**: `ws://localhost:8768`
 - **Public Ngrok Endpoints** (`--ngrok`): `https://xxxx.ngrok-free.app/mcp` & `https://xxxx.ngrok-free.app/sse`
 
-For step-by-step setup guides, see the [Claude Code & AI Agent Guide](./docs/CLAUDE_CODE_GUIDE.md).
+For step-by-step setup guides, see the [Claude Code & AI Agent Guide](../../docs/CLAUDE_CODE_GUIDE.md), [User Guide](../../docs/USERGUIDE.md), and [System Design](../../docs/DESIGN.md) (packaged under `./docs/` in the published NPM distribution).
 
 ---
 

@@ -3,11 +3,18 @@ import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { randomUUID } from 'crypto';
 import { BridgeManager } from '../services/bridge-manager';
+import {
+  BUILTIN_BROWSER_TOOLS,
+  executeBuiltinBrowserTool,
+  isBuiltinBrowserTool,
+} from '../services/browser-tools';
 import { createSdkMcpServer } from '../services/mcp-server';
 import { JsonRpcRequest } from '../types';
 
 export function createMcpRouter(bridgeManager: BridgeManager): Router {
   const router = Router();
+  const startedAt = new Date();
+  const startedAtMs = Date.now();
 
   // Active SSE Transports map by sessionId
   const sseTransports = new Map<string, SSEServerTransport>();
@@ -21,8 +28,11 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
     res.json({
       status: 'ok',
       service: 'mcp-gateway',
+      uptimeMs: Date.now() - startedAtMs,
+      startedAt: startedAt.toISOString(),
       activeBridgesCount: bridges.length,
       bridges: bridges.map((b) => ({
+        connectionId: b.connectionId,
         bridgeId: b.bridgeId,
         workspaceId: b.workspaceId,
         clientName: b.clientName,
@@ -92,6 +102,14 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
     const jsonRpcReq = req.body as JsonRpcRequest;
     if (jsonRpcReq && jsonRpcReq.jsonrpc === '2.0' && jsonRpcReq.method) {
       try {
+        if (jsonRpcReq.method === 'tools/call' && isBuiltinBrowserTool(jsonRpcReq.params?.name)) {
+          const result = await executeBuiltinBrowserTool(
+            jsonRpcReq.params?.name,
+            jsonRpcReq.params?.arguments || {}
+          );
+          res.json({ jsonrpc: '2.0', id: jsonRpcReq.id, result });
+          return;
+        }
         const workspaceId =
           (req.query.workspaceId as string) || (req.headers['x-workspace-id'] as string);
         const response = await bridgeManager.forwardRequest(jsonRpcReq, undefined, 30000, workspaceId);
@@ -128,8 +146,31 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
           res.json({
             jsonrpc: '2.0',
             id: jsonRpcReq.id,
-            result: { tools: bridgeManager.getAggregatedTools(workspaceId) },
+            result: {
+              tools: [...BUILTIN_BROWSER_TOOLS, ...bridgeManager.getAggregatedTools(workspaceId)],
+            },
           });
+          return;
+        }
+
+        if (
+          jsonRpcReq?.jsonrpc === '2.0' &&
+          jsonRpcReq.method === 'tools/call' &&
+          isBuiltinBrowserTool(jsonRpcReq.params?.name)
+        ) {
+          try {
+            const result = await executeBuiltinBrowserTool(
+              jsonRpcReq.params?.name,
+              jsonRpcReq.params?.arguments || {}
+            );
+            res.json({ jsonrpc: '2.0', id: jsonRpcReq.id, result });
+          } catch (err: any) {
+            res.status(500).json({
+              jsonrpc: '2.0',
+              id: jsonRpcReq.id,
+              error: { code: -32603, message: `Browser Inspector Error: ${err?.message || err}` },
+            });
+          }
           return;
         }
 

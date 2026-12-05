@@ -45,9 +45,27 @@ interface QueuedRequest {
  * connections. Only ONE request is ever actually in flight (socket.send)
  * on a given connection at a time; the browser side can't multiplex.
  */
+interface RegisterPayload {
+  tabId?: number;
+  host?: string;
+  url?: string;
+  title?: string;
+}
+
+export interface TabTargetFilter {
+  tabId?: number;
+  connectionId?: string;
+  host?: string;
+}
+
 interface ConnectionState {
   id: string;
   socket: WebSocket;
+  tabId?: number;
+  host?: string;
+  url?: string;
+  title?: string;
+  connectedAt: string;
   contextInitialized: boolean;
   finalTextMap: Map<string, string>;
   pendingRequests: Map<string, PendingRequest>;
@@ -70,6 +88,7 @@ export class WebSocketServer {
       const state: ConnectionState = {
         id: connectionId,
         socket,
+        connectedAt: new Date().toISOString(),
         contextInitialized: false,
         finalTextMap: new Map(),
         pendingRequests: new Map(),
@@ -103,6 +122,16 @@ export class WebSocketServer {
         switch (jsonObject.type) {
           case CommuteEvent.Register: {
             console.log("request register", jsonObject);
+            const rawData = jsonObject.data as unknown;
+            if (typeof rawData === 'number') {
+              state.tabId = rawData;
+            } else if (rawData && typeof rawData === 'object') {
+              const info = rawData as RegisterPayload;
+              if (typeof info.tabId === 'number') state.tabId = info.tabId;
+              if (typeof info.host === 'string') state.host = info.host;
+              if (typeof info.url === 'string') state.url = info.url;
+              if (typeof info.title === 'string') state.title = info.title;
+            }
             socket.send(JSON.stringify({ type: CommuteEvent.RegisterResponse }));
             break;
           }
@@ -311,6 +340,162 @@ export class WebSocketServer {
       console.log(`Connection ${state.id} busy, queuing request uuid: ${targetUuid}`);
       state.queue.push({ request, targetUuid, callback });
     }
+  }
+
+  public getListeningPort(): number {
+    const addr = this.server.address();
+    if (typeof addr === 'object' && addr && 'port' in addr) {
+      return addr.port;
+    }
+    return process.env.WS_PORT ? Number(process.env.WS_PORT) : 8765;
+  }
+
+  public getConnectionsSummary() {
+    return Array.from(this.connections.values()).map((state) => ({
+      id: state.id,
+      tabId: state.tabId,
+      host: state.host,
+      url: state.url,
+      title: state.title,
+      connectedAt: state.connectedAt,
+      readyState: state.socket.readyState,
+      contextInitialized: state.contextInitialized,
+      inFlightCount: state.pendingRequests.size,
+      queuedCount: state.queue.length,
+    }));
+  }
+
+  public getConnectedTabs() {
+    return Array.from(this.connections.values())
+      .filter((state) => state.socket.readyState === WebSocket.OPEN)
+      .map((state) => ({
+        connectionId: state.id,
+        tabId: state.tabId,
+        host: state.host,
+        url: state.url,
+        title: state.title,
+        connectedAt: state.connectedAt,
+        inFlightCount: state.pendingRequests.size,
+        queuedCount: state.queue.length,
+      }));
+  }
+
+  private findConnection(target: TabTargetFilter = {}): ConnectionState {
+    const open = Array.from(this.connections.values()).filter(
+      (s) => s.socket.readyState === WebSocket.OPEN
+    );
+
+    if (open.length === 0) {
+      throw new Error('No browser tabs are currently connected to gpt-auto-api');
+    }
+
+    if (target.connectionId) {
+      const match = open.find((s) => s.id === target.connectionId);
+      if (!match) {
+        throw new Error(`No connected tab found for connectionId "${target.connectionId}"`);
+      }
+      return match;
+    }
+
+    if (typeof target.tabId === 'number') {
+      const match = open.find((s) => s.tabId === target.tabId);
+      if (!match) {
+        throw new Error(`No connected tab found for tabId ${target.tabId}`);
+      }
+      return match;
+    }
+
+    if (target.host) {
+      const exact = open.filter((s) => s.host === target.host);
+      if (exact.length === 1) return exact[0];
+      if (exact.length > 1) {
+        throw new Error(
+          `Multiple tabs connected for host "${target.host}". Specify tabId or connectionId (${exact
+            .map((s) => `tabId=${s.tabId ?? 'unknown'}`)
+            .join(', ')}).`
+        );
+      }
+
+      const fuzzy = open.filter((s) => s.host?.includes(target.host!));
+      if (fuzzy.length === 1) return fuzzy[0];
+      if (fuzzy.length > 1) {
+        throw new Error(
+          `Multiple tabs match host "${target.host}". Specify tabId or connectionId.`
+        );
+      }
+      throw new Error(`No connected tab found for host "${target.host}"`);
+    }
+
+    if (open.length === 1) {
+      return open[0];
+    }
+
+    throw new Error(
+      `Multiple browser tabs are connected (${open
+        .map((s) => `${s.host || 'unknown'}:tabId=${s.tabId ?? s.id}`)
+        .join(', ')}). Specify tabId, host, or connectionId.`
+    );
+  }
+
+  /**
+   * Sends a non-blocking control RPC (e.g. DOM inspection or selector update)
+   * correlated by requestId, bypassing the chat taskQueue.
+   */
+  public sendControlRequest<T = any>(
+    target: TabTargetFilter,
+    requestType: CommuteEvent,
+    responseType: CommuteEvent,
+    payload: Record<string, unknown> = {},
+    timeoutMs = 10000
+  ): Promise<T> {
+    const state = this.findConnection(target);
+    const requestId = randomUUID();
+
+    return new Promise<T>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        state.socket.off('message', listener);
+        state.socket.off('close', onClose);
+      };
+
+      const onClose = () => {
+        cleanup();
+        reject(new Error('Browser tab disconnected before responding'));
+      };
+
+      const listener = (raw: WebSocket.RawData) => {
+        try {
+          const msg = JSON.parse(raw.toString('utf8')) as WSPayload<any>;
+          if (msg.type === responseType && msg.data?.requestId === requestId) {
+            cleanup();
+            if (msg.data?.ok === false) {
+              reject(new Error(msg.data.error || 'Browser control request failed'));
+            } else {
+              resolve(msg.data as T);
+            }
+          }
+        } catch {
+          // ignore unrelated frames
+        }
+      };
+
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`Timed out waiting for ${responseType} from browser tab`));
+      }, timeoutMs);
+
+      state.socket.on('message', listener);
+      state.socket.once('close', onClose);
+      state.socket.send(
+        JSON.stringify({
+          type: requestType,
+          data: {
+            ...payload,
+            requestId,
+          },
+        })
+      );
+    });
   }
 
   /**

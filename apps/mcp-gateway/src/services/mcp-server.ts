@@ -9,6 +9,11 @@ import {
   PingRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { BridgeManager } from './bridge-manager';
+import {
+  BUILTIN_BROWSER_TOOLS,
+  executeBuiltinBrowserTool,
+  isBuiltinBrowserTool,
+} from './browser-tools';
 import { JsonRpcRequest } from '../types';
 
 export function createSdkMcpServer(bridgeManager: BridgeManager, workspaceId?: string): Server {
@@ -28,7 +33,8 @@ export function createSdkMcpServer(bridgeManager: BridgeManager, workspaceId?: s
 
   // 1. List Tools Handler
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const tools = bridgeManager.getAggregatedTools(workspaceId);
+    const bridgeTools = bridgeManager.getAggregatedTools(workspaceId);
+    const tools = [...BUILTIN_BROWSER_TOOLS, ...bridgeTools];
     return {
       tools: tools.map((t) => ({
         name: t.name,
@@ -41,6 +47,10 @@ export function createSdkMcpServer(bridgeManager: BridgeManager, workspaceId?: s
   // 2. Call Tool Handler
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
+    if (isBuiltinBrowserTool(name)) {
+      return executeBuiltinBrowserTool(name, (args || {}) as Record<string, unknown>);
+    }
+
     const jsonRpcReq: JsonRpcRequest = {
       jsonrpc: '2.0',
       id: `sdk-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,

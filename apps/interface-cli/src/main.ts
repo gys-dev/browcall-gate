@@ -3,6 +3,11 @@ import * as fs from 'fs';
 import * as http from 'http';
 import { spawn, ChildProcess, execSync } from 'child_process';
 import * as readline from 'readline';
+import {
+  buildMcpConfigObject,
+  parseCliArgs,
+  sanitizeWorkspaceId,
+} from './cli-helpers';
 
 interface ServiceConfig {
   name: string;
@@ -26,7 +31,7 @@ const SERVICES: Record<string, ServiceConfig> = {
     name: 'gpt-auto-api',
     distPath: 'gpt-auto-api/main.js',
     description: 'GPT Auto API server (OpenAI / Anthropic / SSE endpoint)',
-    defaultEnv: { PORT: '8766' },
+    defaultEnv: { PORT: '8766', WS_PORT: '8765' },
     color: COLOR_CYAN,
   },
   'mcp-gateway': {
@@ -52,6 +57,10 @@ interface ActiveService {
 }
 
 const activeProcesses = new Map<string, ActiveService>();
+let ngrokChildProcess: ChildProcess | null = null;
+let supervisorActive = false;
+let supervisorKillOthersOnStop = true;
+let activeSupervisorOptions: Record<string, string> = {};
 
 function resolveServicePath(serviceKey: string): string | null {
   const service = SERVICES[serviceKey];
@@ -95,20 +104,11 @@ function locateMcpTemplate(): string | null {
   return null;
 }
 
-function sanitizeWorkspaceId(folderPath: string): string {
-  const folderName = path.basename(path.resolve(folderPath));
-  const sanitized = folderName
-    .toLowerCase()
-    .replace(/[^a-zA-Z0-9]/g, '_')
-    .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  return sanitized || 'local_bridge';
-}
-
 function generateMcpConfigFromTemplate(
   projectDir: string,
   wsPort = '8768',
-  outputConfigPath?: string
+  outputConfigPath?: string,
+  overrides: { workspaceId?: string; bridgeId?: string; clientName?: string; gatewayUrl?: string } = {}
 ): string {
   const resolvedProjectDir = path.resolve(projectDir);
   if (!fs.existsSync(resolvedProjectDir)) {
@@ -116,101 +116,32 @@ function generateMcpConfigFromTemplate(
   }
 
   const templatePath = locateMcpTemplate();
-  let configData: any;
+  let templateRaw: string | null = null;
 
   if (templatePath) {
     try {
-      const raw = fs.readFileSync(templatePath, 'utf8');
-      configData = JSON.parse(raw);
+      templateRaw = fs.readFileSync(templatePath, 'utf8');
       console.log(`${COLOR_CYAN}[MCP Config] Loaded template from ${templatePath}${COLOR_RESET}`);
-    } catch (err) {
-      console.warn(`${COLOR_YELLOW}[MCP Config] Warning: Could not parse template at ${templatePath}. Using fallback config.${COLOR_RESET}`);
+    } catch {
+      console.warn(
+        `${COLOR_YELLOW}[MCP Config] Warning: Could not read template at ${templatePath}. Using fallback config.${COLOR_RESET}`
+      );
     }
   }
 
-  const projectWorkspaceId = sanitizeWorkspaceId(resolvedProjectDir);
-
-  if (!configData) {
-    configData = {
-      gatewayUrl: `ws://localhost:${wsPort}`,
-      workspaceId: projectWorkspaceId,
-      bridgeId: projectWorkspaceId,
-      clientName: `${projectWorkspaceId} Bridge`,
-      mcpServers: {
-        filesystem: {
-          command: 'npm',
-          args: ['exec', '--yes', '@modelcontextprotocol/server-filesystem', resolvedProjectDir],
-        },
-      },
-    };
-  } else {
-    configData.gatewayUrl = `ws://localhost:${wsPort}`;
-    // Always derive workspaceId and bridgeId from the target project's root
-    // folder name. Do not keep IDs from the sample/template config.
-    configData.workspaceId = projectWorkspaceId;
-    configData.bridgeId = projectWorkspaceId;
-    configData.clientName = `${projectWorkspaceId} Bridge`;
-
-    if (configData.mcpServers && configData.mcpServers.filesystem) {
-      if (Array.isArray(configData.mcpServers.filesystem.args)) {
-        const args = configData.mcpServers.filesystem.args;
-        const fsPkgIdx = args.indexOf('@modelcontextprotocol/server-filesystem');
-        if (fsPkgIdx !== -1 && fsPkgIdx + 1 < args.length) {
-          args[fsPkgIdx + 1] = resolvedProjectDir;
-        } else {
-          args[args.length - 1] = resolvedProjectDir;
-        }
-      }
-    }
-
-    if (configData.mcpServers) {
-      for (const [srvName, srvConfig] of Object.entries(configData.mcpServers)) {
-        if (srvName === 'filesystem') continue;
-        const config = srvConfig as any;
-        if (config.command === 'node' && Array.isArray(config.args) && config.args.length > 0) {
-          const scriptPath = config.args[0];
-          if (path.isAbsolute(scriptPath) && !fs.existsSync(scriptPath)) {
-            console.warn(`${COLOR_YELLOW}[MCP Config] Omitting '${srvName}' because script path '${scriptPath}' does not exist on this machine.${COLOR_RESET}`);
-            delete configData.mcpServers[srvName];
-          }
-        }
-      }
-    }
-  }
-
+  const configData = buildMcpConfigObject(templateRaw, resolvedProjectDir, wsPort, overrides);
   const targetFile = outputConfigPath || path.join(resolvedProjectDir, 'mcp-config.json');
+  const targetDir = path.dirname(targetFile);
+  if (!fs.existsSync(targetDir)) {
+    fs.mkdirSync(targetDir, { recursive: true });
+  }
+
   fs.writeFileSync(targetFile, JSON.stringify(configData, null, 2), 'utf8');
   console.log(`${COLOR_GREEN}[MCP Config] Built mcp-config.json at: ${COLOR_BOLD}${targetFile}${COLOR_RESET}`);
   console.log(`  └─ Filesystem target directory: ${COLOR_BOLD}${resolvedProjectDir}${COLOR_RESET}`);
   console.log(`  └─ Gateway WebSocket URL     : ${COLOR_BOLD}${configData.gatewayUrl}${COLOR_RESET}\n`);
 
   return targetFile;
-}
-
-function loadEnvFile(envFilePath: string): Record<string, string> {
-  const env: Record<string, string> = {};
-  if (!fs.existsSync(envFilePath)) return env;
-
-  try {
-    const content = fs.readFileSync(envFilePath, 'utf8');
-    const lines = content.split('\n');
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const eqIdx = trimmed.indexOf('=');
-      if (eqIdx > 0) {
-        const key = trimmed.substring(0, eqIdx).trim();
-        let val = trimmed.substring(eqIdx + 1).trim();
-        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-          val = val.substring(1, val.length - 1);
-        }
-        env[key] = val;
-      }
-    }
-  } catch (err) {
-    console.warn(`${COLOR_YELLOW}Warning: Could not parse env file ${envFilePath}:${COLOR_RESET}`, err);
-  }
-  return env;
 }
 
 function killProcessOnPort(portStr: string | number) {
@@ -220,7 +151,10 @@ function killProcessOnPort(portStr: string | number) {
   try {
     let pids: string[] = [];
     if (process.platform === 'win32') {
-      const netstatOutput = execSync(`netstat -ano | findstr :${port}`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+      const netstatOutput = execSync(`netstat -ano | findstr :${port}`, {
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
       const lines = netstatOutput.split('\n');
       for (const line of lines) {
         const parts = line.trim().split(/\s+/);
@@ -232,9 +166,15 @@ function killProcessOnPort(portStr: string | number) {
         }
       }
     } else {
-      const lsofOutput = execSync(`lsof -t -i:${port}`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+      const lsofOutput = execSync(`lsof -t -i:${port}`, {
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }).trim();
       if (lsofOutput) {
-        pids = lsofOutput.split('\n').map((p) => p.trim()).filter((p) => p && p !== String(process.pid));
+        pids = lsofOutput
+          .split('\n')
+          .map((p) => p.trim())
+          .filter((p) => p && p !== String(process.pid));
       }
     }
 
@@ -247,38 +187,82 @@ function killProcessOnPort(portStr: string | number) {
         } else {
           process.kill(Number(pid), 'SIGKILL');
         }
-      } catch { }
+      } catch {
+        // ignore
+      }
     }
-  } catch { }
+  } catch {
+    // ignore when no listener is found
+  }
 }
 
-function killPreviousServiceProcesses(serviceKey?: string) {
+function findMatchingPids(pattern: string): number[] {
+  if (process.platform === 'win32') return [];
+  try {
+    const psOutput = execSync('ps -eo pid=,args=', {
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const pids: number[] = [];
+    for (const line of psOutput.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const spaceIdx = trimmed.indexOf(' ');
+      if (spaceIdx <= 0) continue;
+      const pid = Number(trimmed.slice(0, spaceIdx).trim());
+      const cmd = trimmed.slice(spaceIdx + 1);
+      if (!Number.isFinite(pid) || pid === process.pid) continue;
+      if (cmd.includes(pattern)) {
+        pids.push(pid);
+      }
+    }
+    return pids;
+  } catch {
+    return [];
+  }
+}
+
+function killPreviousServiceProcesses(serviceKey?: string, configPath?: string) {
   const targets = serviceKey ? [serviceKey] : Object.keys(SERVICES);
 
   for (const key of targets) {
-    if (key === 'local-mcp-bridge') continue;
     const service = SERVICES[key];
     if (!service) continue;
 
-    const pattern = service.distPath;
-    try {
-      if (process.platform !== 'win32') {
-        const psOutput = execSync(`ps aux | grep "${pattern}" | grep -v grep`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
-        if (psOutput) {
-          const lines = psOutput.split('\n');
-          for (const line of lines) {
-            const parts = line.trim().split(/\s+/);
-            const pid = parts[1];
-            if (pid && pid !== String(process.pid)) {
-              console.log(`${COLOR_YELLOW}[Cleanup] Killing previous ${key} process (PID: ${pid})...${COLOR_RESET}`);
-              try {
-                process.kill(Number(pid), 'SIGKILL');
-              } catch { }
-            }
+    if (key === 'local-mcp-bridge') {
+      if (configPath) {
+        const pids = findMatchingPids(configPath);
+        for (const pid of pids) {
+          console.log(`${COLOR_YELLOW}[Cleanup] Killing local-mcp-bridge for ${configPath} (PID: ${pid})...${COLOR_RESET}`);
+          try {
+            process.kill(pid, 'SIGTERM');
+          } catch {
+            // ignore
+          }
+        }
+      } else if (!serviceKey) {
+        const pids = findMatchingPids(service.distPath);
+        for (const pid of pids) {
+          console.log(`${COLOR_YELLOW}[Cleanup] Killing previous ${key} process (PID: ${pid})...${COLOR_RESET}`);
+          try {
+            process.kill(pid, 'SIGTERM');
+          } catch {
+            // ignore
           }
         }
       }
-    } catch { }
+      continue;
+    }
+
+    const pids = findMatchingPids(service.distPath);
+    for (const pid of pids) {
+      console.log(`${COLOR_YELLOW}[Cleanup] Killing previous ${key} process (PID: ${pid})...${COLOR_RESET}`);
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 
@@ -297,7 +281,16 @@ function killAllPreviousBackend(customEnv: Record<string, string> = {}) {
   killProcessOnPort(wsPort);
 }
 
-function startService(serviceKey: string, customEnv: Record<string, string> = {}): boolean {
+interface StartServiceCallbacks {
+  onChildExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
+}
+
+function startService(
+  serviceKey: string,
+  customEnv: Record<string, string> = {},
+  noKillOthers = false,
+  callbacks: StartServiceCallbacks = {}
+): boolean {
   const service = SERVICES[serviceKey];
   if (!service) {
     console.error(`${COLOR_RED}Error: Unknown service "${serviceKey}"${COLOR_RESET}`);
@@ -309,15 +302,17 @@ function startService(serviceKey: string, customEnv: Record<string, string> = {}
     return true;
   }
 
-  // Build service-specific isolated environment map
   const serviceSpecificEnv: Record<string, string> = {};
+  const extraArgs: string[] = [];
 
   if (serviceKey === 'gpt-auto-api') {
     const httpPort = customEnv['PORT'] || service.defaultEnv['PORT'] || '8766';
     const wsPort = customEnv['WS_PORT_API'] || service.defaultEnv['WS_PORT'] || '8765';
-    killPreviousServiceProcesses(serviceKey);
-    killProcessOnPort(httpPort);
-    killProcessOnPort(wsPort);
+    if (!noKillOthers) {
+      killPreviousServiceProcesses(serviceKey);
+      killProcessOnPort(httpPort);
+      killProcessOnPort(wsPort);
+    }
 
     serviceSpecificEnv['PORT'] = httpPort;
     serviceSpecificEnv['HTTP_PORT'] = httpPort;
@@ -325,16 +320,17 @@ function startService(serviceKey: string, customEnv: Record<string, string> = {}
   } else if (serviceKey === 'mcp-gateway') {
     const httpPort = customEnv['PORT_GATEWAY'] || service.defaultEnv['PORT'] || '8767';
     const wsPort = customEnv['WS_PORT'] || service.defaultEnv['WS_PORT'] || '8768';
-    killPreviousServiceProcesses(serviceKey);
-    killProcessOnPort(httpPort);
-    killProcessOnPort(wsPort);
+    if (!noKillOthers) {
+      killPreviousServiceProcesses(serviceKey);
+      killProcessOnPort(httpPort);
+      killProcessOnPort(wsPort);
+    }
 
     serviceSpecificEnv['PORT'] = httpPort;
     serviceSpecificEnv['GATEWAY_HTTP_PORT'] = httpPort;
     serviceSpecificEnv['WS_PORT'] = wsPort;
     serviceSpecificEnv['GATEWAY_WS_PORT'] = wsPort;
   } else if (serviceKey === 'local-mcp-bridge') {
-    killPreviousServiceProcesses(serviceKey);
     const targetWsPort = customEnv['WS_PORT'] || '8768';
     const targetHost = customEnv['GATEWAY_HOST'] || 'localhost';
     const gwUrl = customEnv['GATEWAY_URL'] || `ws://${targetHost}:${targetWsPort}`;
@@ -342,19 +338,28 @@ function startService(serviceKey: string, customEnv: Record<string, string> = {}
     serviceSpecificEnv['GATEWAY_WS_URL'] = gwUrl;
     if (customEnv['BRIDGE_CONFIG_PATH']) {
       serviceSpecificEnv['BRIDGE_CONFIG_PATH'] = customEnv['BRIDGE_CONFIG_PATH'];
+      extraArgs.push('--config', customEnv['BRIDGE_CONFIG_PATH']);
     }
     const targetProjectDir = customEnv['PROJECT_DIR'] || process.cwd();
     const wsId = sanitizeWorkspaceId(targetProjectDir);
-    serviceSpecificEnv['WORKSPACE_ID'] = customEnv['WORKSPACE_ID'] || wsId;
-    serviceSpecificEnv['BRIDGE_ID'] = customEnv['BRIDGE_ID'] || wsId;
+    if (customEnv['WORKSPACE_ID']) {
+      serviceSpecificEnv['WORKSPACE_ID'] = customEnv['WORKSPACE_ID'];
+    } else if (!customEnv['BRIDGE_CONFIG_PATH']) {
+      serviceSpecificEnv['WORKSPACE_ID'] = wsId;
+    }
+    if (customEnv['BRIDGE_ID']) {
+      serviceSpecificEnv['BRIDGE_ID'] = customEnv['BRIDGE_ID'];
+    } else if (!customEnv['BRIDGE_CONFIG_PATH']) {
+      serviceSpecificEnv['BRIDGE_ID'] = wsId;
+    }
   }
 
   const resolvedPath = resolveServicePath(serviceKey);
   if (!resolvedPath) {
     console.error(
       `${COLOR_RED}Error: Could not locate build file for "${serviceKey}".${COLOR_RESET}\n` +
-      `Expected main.js at dist/apps/${service.distPath}\n` +
-      `Please ensure all backend apps are built by running: ${COLOR_BOLD}yarn build${COLOR_RESET} or ${COLOR_BOLD}nx run-many -t build${COLOR_RESET}`
+        `Expected main.js at dist/apps/${service.distPath}\n` +
+        `Please ensure all backend apps are built by running: ${COLOR_BOLD}yarn build${COLOR_RESET} or ${COLOR_BOLD}nx run-many -t build${COLOR_RESET}`
     );
     return false;
   }
@@ -368,9 +373,9 @@ function startService(serviceKey: string, customEnv: Record<string, string> = {}
   const prefix = `${service.color}[${service.name}]${COLOR_RESET} `;
   console.log(`${prefix}Starting from ${COLOR_BOLD}${resolvedPath}${COLOR_RESET}...`);
 
-  const child = spawn(process.execPath, [resolvedPath], {
+  const child = spawn(process.execPath, [resolvedPath, ...extraArgs], {
     env: mergedEnv,
-    stdio: ['inherit', 'pipe', 'pipe'],
+    stdio: [process.stdin.isTTY ? 'inherit' : 'ignore', 'pipe', 'pipe'],
   });
 
   child.stdout?.on('data', (data: Buffer) => {
@@ -395,11 +400,13 @@ function startService(serviceKey: string, customEnv: Record<string, string> = {}
     activeProcesses.delete(serviceKey);
     const exitMsg = code !== null ? `exited with code ${code}` : `terminated by signal ${signal}`;
     console.log(`${prefix}${COLOR_YELLOW}Process ${exitMsg}${COLOR_RESET}`);
+    callbacks.onChildExit?.(code, signal);
   });
 
   child.on('error', (err) => {
     activeProcesses.delete(serviceKey);
     console.error(`${prefix}${COLOR_RED}Failed to start process:${COLOR_RESET}`, err);
+    callbacks.onChildExit?.(1, null);
   });
 
   activeProcesses.set(serviceKey, {
@@ -414,20 +421,25 @@ function startService(serviceKey: string, customEnv: Record<string, string> = {}
 function stopService(serviceKey: string) {
   const active = activeProcesses.get(serviceKey);
   if (!active) {
-    console.log(`${COLOR_YELLOW}Service "${serviceKey}" is not running.${COLOR_RESET}`);
     return;
   }
 
   console.log(`${active.config.color}[${serviceKey}]${COLOR_RESET} Stopping process...`);
-  active.process.kill('SIGINT');
+  try {
+    active.process.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
   setTimeout(() => {
     if (activeProcesses.has(serviceKey)) {
-      active.process.kill('SIGKILL');
+      try {
+        active.process.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
     }
-  }, 2000);
+  }, 2000).unref();
 }
-
-let ngrokChildProcess: ChildProcess | null = null;
 
 function getNgrokPublicUrl(): Promise<string | null> {
   return new Promise((resolve) => {
@@ -442,7 +454,9 @@ function getNgrokPublicUrl(): Promise<string | null> {
             resolve(httpsTunnel.public_url);
             return;
           }
-        } catch { }
+        } catch {
+          // ignore
+        }
         resolve(null);
       });
     });
@@ -459,7 +473,9 @@ async function startNgrokTunnel(gatewayPort: string | number, authtoken?: string
   if (authtoken) {
     try {
       execSync(`ngrok config add-authtoken ${authtoken}`, { stdio: 'pipe' });
-    } catch { }
+    } catch {
+      // ignore
+    }
   }
 
   console.log(`${COLOR_CYAN}[Ngrok] Starting ngrok tunnel for MCP Gateway on port ${gatewayPort}...${COLOR_RESET}`);
@@ -483,7 +499,9 @@ async function startNgrokTunnel(gatewayPort: string | number, authtoken?: string
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       ngrokChildProcess = fallbackChild;
-    } catch { }
+    } catch {
+      // ignore
+    }
   });
 
   for (let i = 0; i < 12; i++) {
@@ -497,39 +515,104 @@ async function startNgrokTunnel(gatewayPort: string | number, authtoken?: string
   return null;
 }
 
-function stopAllServices(customEnv: Record<string, string> = {}) {
+function stopOwnedServices() {
   resetTerminalLayout();
-  console.log(`\n${COLOR_YELLOW}Stopping all running services and releasing ports...${COLOR_RESET}`);
   if (ngrokChildProcess) {
     try {
       ngrokChildProcess.kill('SIGKILL');
       ngrokChildProcess = null;
-    } catch { }
+    } catch {
+      // ignore
+    }
   }
   for (const [key] of activeProcesses) {
     stopService(key);
   }
-  killAllPreviousBackend(customEnv);
 }
 
-function showStatus() {
-  console.log(`\n${COLOR_BOLD}=== Browcall Backend Component Status ===${COLOR_RESET}\n`);
-  for (const [key, service] of Object.entries(SERVICES)) {
+function stopAllServices(customEnv: Record<string, string> = {}) {
+  if (!supervisorActive) return;
+  console.log(`\n${COLOR_YELLOW}Stopping managed services...${COLOR_RESET}`);
+  stopOwnedServices();
+  if (supervisorKillOthersOnStop) {
+    killAllPreviousBackend(customEnv);
+  }
+  supervisorActive = false;
+}
+
+function fetchJson(url: string, timeoutMs = 1200): Promise<any | null> {
+  return new Promise((resolve) => {
+    const req = http.get(url, (res) => {
+      let raw = '';
+      res.on('data', (chunk) => (raw += chunk));
+      res.on('end', () => {
+        try {
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            resolve(JSON.parse(raw));
+            return;
+          }
+        } catch {
+          // ignore
+        }
+        resolve(null);
+      });
+    });
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+  });
+}
+
+async function showStatus(options: Record<string, string> = {}, jsonOutput = false) {
+  const apiPort = options['PORT'] || SERVICES['gpt-auto-api'].defaultEnv['PORT'];
+  const gwPort = options['PORT_GATEWAY'] || SERVICES['mcp-gateway'].defaultEnv['PORT'];
+  const [apiHealth, gwHealth] = await Promise.all([
+    fetchJson(`http://127.0.0.1:${apiPort}/health`),
+    fetchJson(`http://127.0.0.1:${gwPort}/health`),
+  ]);
+
+  const serviceSummaries = Object.entries(SERVICES).map(([key, service]) => {
     const resolvedPath = resolveServicePath(key);
     const active = activeProcesses.get(key);
-    const isBuilt = resolvedPath !== null;
-    const isRunning = active !== undefined;
+    const matchingPids = findMatchingPids(service.distPath);
+    const health =
+      key === 'gpt-auto-api' ? apiHealth : key === 'mcp-gateway' ? gwHealth : null;
+    const isRunning = Boolean(active || health || matchingPids.length > 0);
+    const pid = active?.process.pid || matchingPids[0] || null;
 
-    const statusStr = isRunning
-      ? `${COLOR_GREEN}RUNNING${COLOR_RESET} (PID: ${active.process.pid})`
-      : isBuilt
+    return {
+      name: service.name,
+      description: service.description,
+      built: resolvedPath !== null,
+      distPath: resolvedPath,
+      running: isRunning,
+      pid,
+      pids: matchingPids,
+      health,
+      defaultEnv: service.defaultEnv,
+    };
+  });
+
+  if (jsonOutput) {
+    console.log(JSON.stringify({ services: serviceSummaries }, null, 2));
+    return;
+  }
+
+  console.log(`\n${COLOR_BOLD}=== Browcall Backend Component Status ===${COLOR_RESET}\n`);
+  for (const s of serviceSummaries) {
+    const service = SERVICES[s.name];
+    const statusStr = s.running
+      ? `${COLOR_GREEN}RUNNING${COLOR_RESET}${s.pid ? ` (PID: ${s.pid})` : ''}`
+      : s.built
         ? `${COLOR_CYAN}READY${COLOR_RESET} (Built)`
         : `${COLOR_RED}MISSING BUILD${COLOR_RESET}`;
 
     console.log(`${service.color}● ${service.name}${COLOR_RESET}`);
     console.log(`  Description : ${service.description}`);
     console.log(`  Status      : ${statusStr}`);
-    console.log(`  Dist Path   : ${resolvedPath || 'Not found'}`);
+    console.log(`  Dist Path   : ${s.distPath || 'Not found'}`);
     console.log(`  Default Env : ${JSON.stringify(service.defaultEnv)}`);
     console.log('');
   }
@@ -538,14 +621,6 @@ function showStatus() {
 let ngrokBannerActive = false;
 const NGROK_BANNER_LINES = 10;
 
-/**
- * Keep the ngrok endpoint banner pinned at the top of the terminal while
- * child-process logs continue scrolling underneath it.
- *
- * DECSTBM is supported by common ANSI terminals (macOS Terminal, iTerm2,
- * VS Code terminal, Linux terminals, etc.). For non-TTY output we fall back
- * to a normal console.log so CI/piped output is not affected.
- */
 function printNgrokBanner(ngrokUrl: string) {
   const mcpUrl = `${ngrokUrl}/mcp`;
   const sseUrl = `${ngrokUrl}/sse`;
@@ -568,7 +643,6 @@ function printNgrokBanner(ngrokUrl: string) {
     return;
   }
 
-  // Clear the screen once when switching to the split terminal layout.
   if (!ngrokBannerActive) {
     process.stdout.write('\x1b[2J\x1b[H');
     ngrokBannerActive = true;
@@ -578,21 +652,14 @@ function printNgrokBanner(ngrokUrl: string) {
   const scrollTop = NGROK_BANNER_LINES + 1;
   const scrollBottom = Math.max(scrollTop, terminalHeight);
 
-  // Reserve the top banner lines as a non-scrolling region.
   process.stdout.write(`\x1b[${scrollTop};${scrollBottom}r`);
-
-  // Render the fixed banner at the top.
   process.stdout.write('\x1b[H\x1b[J');
   process.stdout.write(`${banner.join('\n')}\n`);
-
-  // Put subsequent console.log/console.error output inside the scrolling area.
   process.stdout.write(`\x1b[${scrollTop};1H`);
 }
 
 function resetTerminalLayout() {
   if (!ngrokBannerActive || !process.stdout.isTTY) return;
-
-  // Restore normal terminal scrolling before exiting.
   process.stdout.write('\x1b[r\x1b[?25h');
   ngrokBannerActive = false;
 }
@@ -615,10 +682,10 @@ ${COLOR_BOLD}USAGE:${COLOR_RESET}
 ${COLOR_BOLD}COMMANDS:${COLOR_RESET}
   ${COLOR_GREEN}start [services...]${COLOR_RESET}    Start specified backend components or all if none given.
                          Valid services: ${COLOR_CYAN}gpt-auto-api${COLOR_RESET}, ${COLOR_MAGENTA}mcp-gateway${COLOR_RESET}, ${COLOR_GREEN}local-mcp-bridge${COLOR_RESET}
-  ${COLOR_GREEN}status${COLOR_RESET}                 Show build and running status of all services.
+  ${COLOR_GREEN}status${COLOR_RESET}                 Show build and running status of all services (--json supported).
   ${COLOR_GREEN}interactive${COLOR_RESET}            Launch interactive wizard interface with port & project prompts.
   ${COLOR_GREEN}generate-config${COLOR_RESET}        Generate mcp-config.json from template for a target project.
-  ${COLOR_GREEN}kill / stop${COLOR_RESET}            Kill any previously running Browcall processes and release ports.
+  ${COLOR_GREEN}kill / stop${COLOR_RESET}            Kill running Browcall processes (or targeted service / --config).
   ${COLOR_GREEN}help${COLOR_RESET}                   Display this help message.
 
 ${COLOR_BOLD}OPTIONS:${COLOR_RESET}
@@ -626,35 +693,32 @@ ${COLOR_BOLD}OPTIONS:${COLOR_RESET}
   ${COLOR_YELLOW}--api${COLOR_RESET}                  Start gpt-auto-api service.
   ${COLOR_YELLOW}--gateway${COLOR_RESET}              Start mcp-gateway service.
   ${COLOR_YELLOW}--bridge${COLOR_RESET}               Start local-mcp-bridge service.
+  ${COLOR_YELLOW}--no-kill-others${COLOR_RESET}       Do not kill sibling services or overwrite existing configs; propagate child exit code.
   ${COLOR_YELLOW}--project-dir <path>${COLOR_RESET}   Target project directory (default: ${process.cwd()}).
-  ${COLOR_YELLOW}--port-api <port>${COLOR_RESET}       Set port for gpt-auto-api (default: 8766).
-  ${COLOR_YELLOW}--port-gateway <port>${COLOR_RESET}   Set HTTP port for mcp-gateway (default: 8767).
-  ${COLOR_YELLOW}--port-ws <port>${COLOR_RESET}        Set WebSocket port for mcp-gateway (default: 8768).
-  ${COLOR_YELLOW}--ngrok${COLOR_RESET}                 Expose MCP Gateway via public ngrok HTTPS tunnel.
-  ${COLOR_YELLOW}--ngrok-authtoken <token>${COLOR_RESET} Set optional ngrok authtoken.
+  ${COLOR_YELLOW}--config <path>${COLOR_RESET}        Explicit path to mcp-config.json for local-mcp-bridge.
+  ${COLOR_YELLOW}--workspace-id <id>${COLOR_RESET}    Override workspaceId for local-mcp-bridge.
+  ${COLOR_YELLOW}--bridge-id <id>${COLOR_RESET}       Override bridgeId for local-mcp-bridge.
+  ${COLOR_YELLOW}--client-name <name>${COLOR_RESET}   Override clientName when generating mcp-config.json.
+  ${COLOR_YELLOW}--gateway-url <url>${COLOR_RESET}    Override Gateway WebSocket URL for local-mcp-bridge.
+  ${COLOR_YELLOW}--port-api <port>${COLOR_RESET}      Set HTTP port for gpt-auto-api (default: 8766).
+  ${COLOR_YELLOW}--port-api-ws <port>${COLOR_RESET}   Set WebSocket port for gpt-auto-api (default: 8765).
+  ${COLOR_YELLOW}--port-gateway <port>${COLOR_RESET}  Set HTTP port for mcp-gateway (default: 8767).
+  ${COLOR_YELLOW}--port-ws <port>${COLOR_RESET}       Set WebSocket port for mcp-gateway (default: 8768).
+  ${COLOR_YELLOW}--ngrok${COLOR_RESET}                Expose MCP Gateway via public ngrok HTTPS tunnel.
+  ${COLOR_YELLOW}--no-ngrok${COLOR_RESET}             Disable ngrok tunnel when starting mcp-gateway.
+  ${COLOR_YELLOW}--ngrok-authtoken <t>${COLOR_RESET}  Set optional ngrok authtoken.
   ${COLOR_YELLOW}--generate-config${COLOR_RESET}      Build mcp-config.json from mcp-config.sample.json template.
-  ${COLOR_YELLOW}--env-file <path>${COLOR_RESET}       Path to .env file to load.
-
-${COLOR_BOLD}EXAMPLES:${COLOR_RESET}
-  ${COLOR_BLUE}# Start all services targeting a specific new project folder${COLOR_RESET}
-  browcall start --all --project-dir /path/to/my-project --generate-config
-
-  ${COLOR_BLUE}# Start all services with public ngrok tunnel for MCP Gateway${COLOR_RESET}
-  browcall start --all --ngrok
-
-  ${COLOR_BLUE}# Start with custom ports${COLOR_RESET}
-  browcall start gpt-auto-api mcp-gateway --port-api 9000 --port-ws 8800
-
-  ${COLOR_BLUE}# Generate mcp-config.json for target project${COLOR_RESET}
-  browcall generate-config --project-dir /path/to/my-project
-
-  ${COLOR_BLUE}# Run in interactive wizard mode${COLOR_RESET}
-  browcall interactive
+  ${COLOR_YELLOW}--env-file <path>${COLOR_RESET}      Path to .env file to load.
+  ${COLOR_YELLOW}--json${COLOR_RESET}                 Output JSON from status command.
 `);
 }
 
 async function runInteractiveMode(options: Record<string, string>) {
   printHeader();
+  supervisorActive = true;
+  supervisorKillOthersOnStop = true;
+  activeSupervisorOptions = options;
+
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -692,6 +756,8 @@ async function runInteractiveMode(options: Record<string, string>) {
     if (authToken) {
       options['NGROK_AUTHTOKEN'] = authToken;
     }
+  } else {
+    options['NGROK'] = 'false';
   }
 
   if (genConfig.toLowerCase().startsWith('y')) {
@@ -744,7 +810,7 @@ async function runInteractiveMode(options: Record<string, string>) {
         console.log(`${COLOR_RED}Invalid selection.${COLOR_RESET}`);
       }
     } else if (answer === '3') {
-      showStatus();
+      await showStatus(options, false);
     } else if (answer === '4') {
       const configPath = generateMcpConfigFromTemplate(projectDir, gatewayWsPort);
       options['BRIDGE_CONFIG_PATH'] = configPath;
@@ -764,17 +830,18 @@ async function runInteractiveMode(options: Record<string, string>) {
 async function main() {
   const args = process.argv.slice(2);
 
-  // Global process signal listeners for graceful cleanup
   process.on('SIGINT', () => {
-    stopAllServices(options);
+    stopAllServices(activeSupervisorOptions);
     process.exit(0);
   });
   process.on('SIGTERM', () => {
-    stopAllServices(options);
+    stopAllServices(activeSupervisorOptions);
     process.exit(0);
   });
   process.on('exit', () => {
-    stopAllServices(options);
+    if (supervisorActive) {
+      stopOwnedServices();
+    }
   });
 
   if (args.length === 0) {
@@ -787,96 +854,111 @@ async function main() {
     }
   }
 
-  const command = args[0].toLowerCase();
-  const options: Record<string, string> = {
-    NGROK: 'true',
-  };
-  const requestedServices: string[] = [];
-  let shouldGenerateConfig = false;
-  let targetProjectDir = process.cwd();
+  const parsed = parseCliArgs(args);
+  const {
+    command,
+    options,
+    requestedServices,
+    shouldGenerateConfig,
+    targetProjectDir,
+    explicitConfigPath,
+    noKillOthers,
+    jsonOutput,
+    showHelp,
+    showStatus: isStatusCmd,
+    interactive,
+  } = parsed;
 
-  // Parse arguments and flags
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === '--help' || arg === '-h' || command === 'help') {
-      printHelp();
-      return;
-    } else if (arg === 'status') {
-      showStatus();
-      return;
-    } else if (arg === 'interactive' || arg === '--interactive') {
-      await runInteractiveMode(options);
-      return;
-    } else if (arg === 'generate-config' || arg === '--generate-config') {
-      shouldGenerateConfig = true;
-    } else if (arg === '--all') {
-      requestedServices.push(...Object.keys(SERVICES));
-    } else if (arg === '--api') {
-      requestedServices.push('gpt-auto-api');
-    } else if (arg === '--gateway') {
-      requestedServices.push('mcp-gateway');
-    } else if (arg === '--bridge') {
-      requestedServices.push('local-mcp-bridge');
-    } else if (arg === '--project-dir' && i + 1 < args.length) {
-      targetProjectDir = args[++i];
-      options['PROJECT_DIR'] = targetProjectDir;
-    } else if (arg === '--port-api' && i + 1 < args.length) {
-      options['PORT'] = args[++i];
-    } else if ((arg === '--port-api-ws' || arg === '--port-ws-api') && i + 1 < args.length) {
-      options['WS_PORT_API'] = args[++i];
-    } else if (arg === '--port-gateway' && i + 1 < args.length) {
-      options['PORT_GATEWAY'] = args[++i];
-    } else if (arg === '--port-ws' && i + 1 < args.length) {
-      options['WS_PORT'] = args[++i];
-    } else if (arg === '--ngrok') {
-      options['NGROK'] = 'true';
-    } else if (arg === '--no-ngrok') {
-      options['NGROK'] = 'false';
-    } else if (arg === '--ngrok-authtoken' && i + 1 < args.length) {
-      options['NGROK'] = 'true';
-      options['NGROK_AUTHTOKEN'] = args[++i];
-    } else if (arg === '--env-file' && i + 1 < args.length) {
-      const fileEnv = loadEnvFile(args[++i]);
-      Object.assign(options, fileEnv);
-    } else if (SERVICES[arg]) {
-      requestedServices.push(arg);
-    }
+  activeSupervisorOptions = options;
+
+  if (showHelp) {
+    printHelp();
+    return;
+  }
+
+  if (isStatusCmd) {
+    await showStatus(options, jsonOutput);
+    return;
+  }
+
+  if (interactive) {
+    await runInteractiveMode(options);
+    return;
   }
 
   if (command === 'kill' || command === 'stop' || command === 'kill-previous') {
     printHeader();
-    killAllPreviousBackend(options);
-    console.log(`${COLOR_GREEN}${COLOR_BOLD}✅ All previous Browcall processes killed and ports released.${COLOR_RESET}\n`);
+    if (requestedServices.length > 0 || explicitConfigPath) {
+      const targets = requestedServices.length > 0 ? requestedServices : ['local-mcp-bridge'];
+      for (const svc of targets) {
+        killPreviousServiceProcesses(svc, explicitConfigPath);
+      }
+      console.log(`${COLOR_GREEN}${COLOR_BOLD}✅ Stopped requested Browcall service(s).${COLOR_RESET}\n`);
+    } else {
+      killAllPreviousBackend(options);
+      console.log(`${COLOR_GREEN}${COLOR_BOLD}✅ All previous Browcall processes killed and ports released.${COLOR_RESET}\n`);
+    }
     return;
   }
 
   if (command === 'generate-config' && requestedServices.length === 0) {
     const wsPort = options['WS_PORT'] || '8768';
-    generateMcpConfigFromTemplate(targetProjectDir, wsPort);
+    generateMcpConfigFromTemplate(targetProjectDir, wsPort, explicitConfigPath, {
+      workspaceId: options['WORKSPACE_ID'],
+      bridgeId: options['BRIDGE_ID'],
+      clientName: options['CLIENT_NAME'],
+      gatewayUrl: options['GATEWAY_URL'],
+    });
     return;
   }
 
   if (command === 'start' || requestedServices.length > 0 || shouldGenerateConfig) {
     printHeader();
 
-    const wsPort = options['WS_PORT'] || '8768';
-    const configPath = generateMcpConfigFromTemplate(targetProjectDir, wsPort);
-    options['BRIDGE_CONFIG_PATH'] = configPath;
+    const toStart =
+      requestedServices.length > 0 ? Array.from(new Set(requestedServices)) : Object.keys(SERVICES);
 
-    const toStart = requestedServices.length > 0
-      ? Array.from(new Set(requestedServices))
-      : Object.keys(SERVICES);
+    const wsPort = options['WS_PORT'] || '8768';
+    const resolvedConfigPath =
+      explicitConfigPath || path.join(path.resolve(targetProjectDir), 'mcp-config.json');
+
+    const needsBridge = toStart.includes('local-mcp-bridge');
+    if (shouldGenerateConfig || (needsBridge && !fs.existsSync(resolvedConfigPath))) {
+      const generatedPath = generateMcpConfigFromTemplate(targetProjectDir, wsPort, resolvedConfigPath, {
+        workspaceId: options['WORKSPACE_ID'],
+        bridgeId: options['BRIDGE_ID'],
+        clientName: options['CLIENT_NAME'],
+        gatewayUrl: options['GATEWAY_URL'],
+      });
+      options['BRIDGE_CONFIG_PATH'] = generatedPath;
+    } else if (needsBridge && fs.existsSync(resolvedConfigPath)) {
+      options['BRIDGE_CONFIG_PATH'] = resolvedConfigPath;
+    }
+
+    supervisorActive = true;
+    supervisorKillOthersOnStop = !noKillOthers;
 
     console.log(`${COLOR_BOLD}Launching backend components:${COLOR_RESET} ${toStart.join(', ')}\n`);
 
+    const isSingleDaemonChild = noKillOthers && toStart.length === 1;
     let startedCount = 0;
+
     for (const serviceKey of toStart) {
-      if (startService(serviceKey, options)) {
+      const started = startService(serviceKey, options, noKillOthers, {
+        onChildExit: isSingleDaemonChild
+          ? (code) => {
+              supervisorActive = false;
+              process.exit(code ?? 1);
+            }
+          : undefined,
+      });
+      if (started) {
         startedCount++;
       }
     }
 
     if (startedCount === 0) {
+      supervisorActive = false;
       console.error(`\n${COLOR_RED}No services could be started.${COLOR_RESET}`);
       process.exit(1);
     }
@@ -887,14 +969,17 @@ async function main() {
       if (ngrokUrl) {
         printNgrokBanner(ngrokUrl);
       } else {
-        console.warn(`${COLOR_YELLOW}[Ngrok] Could not establish ngrok tunnel. Make sure ngrok is installed or run 'npm i -g ngrok'.${COLOR_RESET}`);
+        console.warn(
+          `${COLOR_YELLOW}[Ngrok] Could not establish ngrok tunnel. Make sure ngrok is installed or run 'npm i -g ngrok'.${COLOR_RESET}`
+        );
       }
     }
 
-    console.log(`\n${COLOR_GREEN}${COLOR_BOLD}Backend components launched successfully.${COLOR_RESET} Press Ctrl+C to stop all services.\n`);
+    console.log(
+      `\n${COLOR_GREEN}${COLOR_BOLD}Backend components launched successfully.${COLOR_RESET} Press Ctrl+C to stop all services.\n`
+    );
 
-    // Keep event loop active
-    setInterval(() => { }, 10000);
+    setInterval(() => undefined, 10000);
   } else {
     console.error(`${COLOR_RED}Unknown command or arguments: ${args.join(' ')}${COLOR_RESET}\n`);
     printHelp();

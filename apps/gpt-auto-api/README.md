@@ -4,11 +4,11 @@ GPT Auto API is the backend component of the GPT Inner Call project. It provides
 
 ## 🚀 Features
 
-- **Live SSE Streaming**: Dedicated `/sse` endpoint (`GET` & `POST`) for real-time live rendering and delta streaming.
-- **Claude Code & Anthropic Compatible**: Implements the `POST /v1/messages` specification supporting Claude Code CLI (`ANTHROPIC_BASE_URL=http://localhost:8766`).
-- **OpenAI Compatible**: Implements the `POST /v1/chat/completions` specification with full SSE delta chunking for modern AI agents.
-- **WebSocket Communication**: Maintains a persistent connection with the browser extension to forward requests.
-- **Flexible Output**: Support for different output formats (`text`, `markdown`, `json`).
+- **Live SSE Streaming**: Dedicated `/sse`, `/v1/sse`, and `/v1/chat/sse` endpoints (`GET` & `POST`) for real-time delta streaming (`connected`, `delta`, `stop`, `error`).
+- **Claude Code & Anthropic Compatible**: Implements `POST /v1/messages` supporting Claude Code CLI (`ANTHROPIC_BASE_URL=http://localhost:8766`), per-connection `initialContext` caching, `json_schema` topic classifier fast-path, and CSV logging (`logs/claude-messages.csv`, `logs/claude-requests.csv`).
+- **OpenAI Compatible**: Implements `POST /v1/chat/completions` with streaming (`chat.completion.chunk`) and non-streaming JSON responses.
+- **Per-Connection WebSocket Queueing**: Manages multiple pinned browser tabs independently (`ConnectionState`), picks idle/least-busy tabs, queues concurrent requests per tab (`300ms` dispatch spacing, `300s` timeout), and enforces strict `uuid` correlation.
+- **Flexible Output**: Supports `markdown` (default), `plain`, and `json` output formats.
 
 ## 🛠 Installation & Running
 
@@ -50,7 +50,8 @@ Streams real-time text updates as they render in the browser extension.
 | :--- | :--- | :--- | :--- |
 | `prompt` / `q` | `string` | No* | Prompt text for single-prompt requests. |
 | `messages` | `Array\|string` | No* | Array of message objects or string prompt. (*Either `prompt` or `messages` is required). |
-| `outputFormat` | `string` | No | Desired format (`markdown`, `json`, `text`). Default: `text`. |
+| `outputFormat` | `string` | No | Desired format (`markdown`, `json`, `plain`). Default: `markdown`. |
+| `agentFormat` | `string` | No | Agent payload metadata tag forwarded in SSE delta events. Default: `raw`. |
 
 #### Example (cURL GET)
 
@@ -100,8 +101,9 @@ OpenAI-compatible chat completions endpoint for AI agents (Cursor, Windsurf, Lan
 | Parameter | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `messages` | `Array` | Yes | An array of message objects (`role`, `content`). |
-| `outputFormat` | `string` | No | Options: `markdown`, `json`, `text`. Default: `text`. |
+| `outputFormat` | `string` | No | Options: `markdown`, `json`, `plain`. Default: `markdown`. |
 | `stream` | `boolean` | No | Enable OpenAI SSE `chat.completion.chunk` delta streaming. |
+| `model` | `string` | No | Model identifier echoed in response chunks. Default: `gpt-auto`. |
 
 #### Request Example (cURL)
 
@@ -119,17 +121,26 @@ curl -N --location 'http://localhost:8766/v1/chat/completions' \
 }'
 ```
 
-## ⚙️ Environment Variables
+---
+
+### 4. Health & Active Connections (`GET /health`, `GET /connections`)
+
+Read-only inspection endpoints used by `interface-cli status` and `desktop-app`:
+- `GET /health`: Returns `{ status, service, httpPort, wsPort, uptimeMs, startedAt, activeConnectionsCount, connections }`.
+- `GET /connections`: Returns `{ count, connections }`, listing each pinned browser tab's `id`, WebSocket `readyState`, `contextInitialized`, `inFlightCount`, and `queuedCount`.
+
+## ⚙️ Environment Variables & CLI Flags
 
 Create a `.env` file in the root or `apps/gpt-auto-api/` directory:
 
-| Variable | Description | Default |
-| :--- | :--- | :--- |
-| `HTTP_PORT` | Port for the HTTP API | `8766` |
-| `WS_PORT` | Port for the WebSocket server | `8765` |
+| Variable | CLI Flag | Description | Default |
+| :--- | :--- | :--- | :--- |
+| `HTTP_PORT` | `--http-port <port>` | Port for the HTTP API | `8766` |
+| `WS_PORT` | `--ws-port <port>` | Port for the WebSocket server | `8765` |
+| `NODE_ENV` | `--node-env <env>` | Node environment | `development` |
 
 ## 🏗 Architecture
 
-1. **Express Server**: Exposes standard OpenAI, Anthropic, and SSE endpoints.
-2. **WebSocket Server**: Manages connections to the Browcall Extension.
-3. **SSE Utility**: Handles live streaming deltas and protocol event formatting.
+1. **Express Server**: Exposes `/v1/chat/completions`, `/v1/messages`, `/sse` (`/v1/sse`, `/v1/chat/sse`), `/health`, and `/connections` endpoints.
+2. **WebSocket Server**: Manages per-connection `ConnectionState` queues and UUID-correlated callbacks to pinned Browcall Extension tabs.
+3. **SSE & Telemetry Utilities**: Handles OpenAI/Anthropic/raw SSE event framing and queued CSV request logging (`logs/claude-messages.csv`, `logs/claude-requests.csv`).

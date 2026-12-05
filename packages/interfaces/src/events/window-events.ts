@@ -10,6 +10,11 @@ export enum ConnectWindowEnum {
 
     Occupied = 'OCCUPIED',
     Available = 'AVAILABLE',
+
+    StartSelectorPicker = 'START_SELECTOR_PICKER',
+    StopSelectorPicker = 'STOP_SELECTOR_PICKER',
+    TestSelectors = 'TEST_SELECTORS',
+    HighlightSelector = 'HIGHLIGHT_SELECTOR',
 }
 
 export interface TabSession {
