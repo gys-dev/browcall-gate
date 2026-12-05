@@ -1,0 +1,46 @@
+appId: com.browcall.desktop
+productName: Browcall Desktop
+copyright: Copyright © 2026 Browcall
+directories:
+  app: dist/apps/desktop-app
+  output: dist/installers/desktop-app
+  buildResources: apps/desktop-app/build
+files:
+  - '**/*'
+extraResources:
+  - from: dist/apps/desktop-app-resources/interface-cli
+    to: interface-cli
+    filter:
+      - '**/*'
+mac:
+  icon: apps/desktop-app/build/icon.png
+  category: public.app-category.developer-tools
+  identity: null
+  artifactName: Browcall-Desktop-${version}-${arch}.${ext}
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64
+dmg:
+  title: Browcall Desktop
+linux:
+  icon: apps/desktop-app/build/icon.png
+  category: Development
+  maintainer: Browcall <dev@browcall.local>
+  synopsis: Browcall Desktop Service & MCP Bridge Manager
+  description: Control center for gpt-auto-api, mcp-gateway, and local-mcp-bridge instances.
+  artifactName: Browcall-Desktop-${version}-${arch}.${ext}
+  desktop:
+    entry:
+      Name: Browcall Desktop
+      StartupWMClass: browcall-desktop
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64

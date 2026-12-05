@@ -1,0 +1,7 @@
+{
+  "name": "desktop-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Browcall Desktop Control Center (Electron)",
+  "main": "main.js"
+}

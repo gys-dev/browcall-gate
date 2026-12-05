@@ -1,0 +1,67 @@
+{
+  "name": "desktop-app",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "apps/desktop-app/src",
+  "projectType": "application",
+  "tags": [],
+  "targets": {
+    "build-renderer": {
+      "executor": "nx:run-commands",
+      "outputs": ["{workspaceRoot}/dist/apps/desktop-app/renderer"],
+      "options": {
+        "command": "vite build --config apps/desktop-app/vite.renderer.config.mts"
+      }
+    },
+    "build-main": {
+      "executor": "nx:run-commands",
+      "outputs": ["{workspaceRoot}/dist/apps/desktop-app/main.js"],
+      "options": {
+        "command": "esbuild apps/desktop-app/src/main/index.ts --bundle --platform=node --format=cjs --external:electron --sourcemap --outfile=dist/apps/desktop-app/main.js"
+      }
+    },
+    "build-preload": {
+      "executor": "nx:run-commands",
+      "outputs": ["{workspaceRoot}/dist/apps/desktop-app/preload.js"],
+      "options": {
+        "command": "esbuild apps/desktop-app/src/preload/index.ts --bundle --platform=node --format=cjs --external:electron --sourcemap --outfile=dist/apps/desktop-app/preload.js"
+      }
+    },
+    "build": {
+      "executor": "nx:run-commands",
+      "options": {
+        "commands": [
+          { "command": "vite build --config apps/desktop-app/vite.renderer.config.mts" },
+          { "command": "esbuild apps/desktop-app/src/main/index.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist/apps/desktop-app/main.js" },
+          { "command": "esbuild apps/desktop-app/src/preload/index.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist/apps/desktop-app/preload.js" }
+        ],
+        "parallel": false
+      }
+    },
+    "serve": {
+      "executor": "nx:run-commands",
+      "options": {
+        "command": "node apps/desktop-app/scripts/dev-runner.js"
+      }
+    },
+    "package-mac": {
+      "executor": "nx:run-commands",
+      "options": {
+        "commands": [
+          { "command": "node apps/desktop-app/scripts/prepare-desktop-resources.js" },
+          { "command": "electron-builder --config apps/desktop-app/electron-builder.yml --mac" }
+        ],
+        "parallel": false
+      }
+    },
+    "package-linux": {
+      "executor": "nx:run-commands",
+      "options": {
+        "commands": [
+          { "command": "node apps/desktop-app/scripts/prepare-desktop-resources.js" },
+          { "command": "electron-builder --config apps/desktop-app/electron-builder.yml --linux" }
+        ],
+        "parallel": false
+      }
+    }
+  }
+}
