@@ -22,6 +22,10 @@
     "default_title": "Browcall Extension",
     "default_popup": "index.html"
   },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
   "background": {
     "service_worker": "background.js",
     "type": "module"
@@ -30,7 +34,8 @@
     "storage",
     "contextMenus",
     "notifications",
-    "activeTab"
+    "activeTab",
+    "tabGroups"
   ],
   "web_accessible_resources": [
     {
@@ -60,6 +65,11 @@
     }
   ],
   "host_permissions": [
-    "https://apis.google.com/*"
+    "https://apis.google.com/*",
+    "https://www.perplexity.ai/*",
+    "https://perplexity.ai/*",
+    "https://chatgpt.com/*",
+    "https://gemini.google.com/*",
+    "https://claude.ai/*"
   ]
 }

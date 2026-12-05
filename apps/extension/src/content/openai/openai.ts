@@ -1,47 +1,28 @@
-
 import { log, sleep } from '../../common/utils';
-import { WSSingleton } from '../../common/ws-singleton';
 import { ContentAppAbstract } from '../content.abstract';
-import { StartPayload } from '../../common/interface';
-import { Decoder } from '../../common/html-decoder/base';
+import { Host, StartPayload } from '../../common/interface';
+import { DEFAULT_SELECTORS } from '../../common/selectors';
 import { DecoderPlain } from '../../common/html-decoder/decoder-plain';
 import { DecoderMarkdown } from '../../common/html-decoder/decoder-markdown';
 import { DecoderJson } from '../../common/html-decoder/decoder-json';
-import { ConnectWindowEnum, WSPayload } from 'interfaces';
 
 export class OpenAIContentApp extends ContentAppAbstract {
+    readonly host = Host.ChatGPT;
 
-    getSelectors(): Record<string, string> {
-        // TODO: Return selectors specific to OpenAI UI
-        return {
-            response: '[data-message-author-role="assistant"]:nth-last-child(1)',
-            input: '#prompt-textarea',
-            inputP: '#prompt-textarea p',
-            composingBtn: '#composer-submit-button',
-            composingState: '[data-testid="stop-button"]',
-            lastNode: '[data-state="closed"]',
-            ignoreClasses: '.bg-token-sidebar-surface-primary > :first-child, .select-none.py-1, .sticky.select-none ',
-            agentBlockImage: '.agent-turn:nth-last-child(1) img'
-            // Add more selectors as needed
-        };
+    constructor() {
+        super();
+        this.selectors = { ...DEFAULT_SELECTORS[Host.ChatGPT] };
     }
 
     getLastResponse() {
-        let selector = '';
-
-        if (this.outputFormat === 'image') {
-            selector = this.getSelectors().agentBlockImage;
-        } else {
-            selector = this.getSelectors().response;
-        }
-
-        const responseEls = document.querySelectorAll(selector);
-        const latestElement = responseEls?.[responseEls.length - 1];
-        return latestElement;
+        const key = this.outputFormat === 'image' ? 'agentBlockImage' : 'response';
+        const responseEls = this.queryAll(key);
+        return responseEls[responseEls.length - 1];
     }
 
     removeIgnoredClasses(rootEl: Element): Element {
-        const ignoreSelector = this.getSelectors().ignoreClasses;
+        const ignoreSelector = this.getSelector('ignoreClasses');
+        if (!ignoreSelector) return rootEl;
         const toRemoves = rootEl.querySelectorAll(ignoreSelector);
         toRemoves.forEach(el => el.remove());
         return rootEl;
@@ -49,7 +30,6 @@ export class OpenAIContentApp extends ContentAppAbstract {
 
     async extractResponseText(): Promise<{ text: string; citations: any[] }> {
         const responseEl = this.getLastResponse();
-
 
         if (!responseEl) {
             return { text: '', citations: [] };
@@ -83,37 +63,36 @@ export class OpenAIContentApp extends ContentAppAbstract {
                 return { text: '', citations: [] };
             }
         }
-
-
     }
 
     isResponseComplete(): boolean {
-        const composingState = document.querySelector(this.getSelectors().composingState);
+        const composingState = this.queryFirst('composingState');
         const latestElement = this.getLastResponse()?.parentElement?.parentElement;
-        const closeState = latestElement?.querySelector(this.getSelectors().lastNode);
+        const lastNodeSelector = this.getSelector('lastNode');
+        const closeState = lastNodeSelector ? latestElement?.querySelector(lastNodeSelector) : null;
 
         if (!composingState && closeState) {
-            return true
+            return true;
         }
         return false;
     }
 
-    async setMode(mode: any): Promise<void> {
+    async setMode(_mode: any): Promise<void> {
         // TODO: Implement mode switching if OpenAI UI supports it
         // Otherwise, leave as a no-op
     }
 
     async start(payload: StartPayload): Promise<void> {
-        const { text, outputFormat, uuid } = payload;
+        const { text, outputFormat } = payload;
         this.outputFormat = outputFormat || 'plain';
-        const inputEl = document.querySelector<HTMLInputElement>(this.getSelectors().inputP);
+        const inputEl = this.queryFirst('inputP') as HTMLInputElement | null;
 
         if (inputEl) {
             inputEl.textContent = text;
             inputEl.dispatchEvent(new Event('input', { bubbles: true }));
             await sleep(200); // slight delay to ensure input is registered
 
-            const submitBtn = document.querySelector<HTMLButtonElement>(this.getSelectors().composingBtn);
+            const submitBtn = this.queryFirst('composingBtn') as HTMLButtonElement | null;
             // Simulate pressing Enter or clicking send
             submitBtn?.click();
         }

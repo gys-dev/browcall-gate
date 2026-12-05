@@ -1,13 +1,14 @@
 # Browcall Extension
 
-The Browcall Extension is a key component of the GPT Inner Call project. It serves as a bridge between your browser and the Browcall API, allowing for automated interactions with AI chat platforms like ChatGPT and Perplexity.
+The Browcall Extension is a key component of the GPT Inner Call project. It serves as a bridge between your browser and `gpt-auto-api`, allowing for automated interactions with live AI chat platforms (**ChatGPT**, **Claude**, **Gemini**, and **Perplexity**).
 
 ## 🚀 Features
 
-- **Platform Support**: Works seamlessly with ChatGPT and Perplexity.
-- **Bi-directional Communication**: Receives commands from the backend API and sends back responses from the AI chat interface.
-- **Manifest V3**: Built using the latest Chrome Extension standards.
-- **React-based UI**: A modern popup interface for managing settings and status.
+- **Platform Support**: Works with `chatgpt.com`, `claude.ai`, `gemini.google.com`, and `perplexity.ai`.
+- **Bi-directional WebSocket Communication**: Receives prompts from `gpt-auto-api` (default WS port `8765`, API port `8766`) and streams extracted responses (`plain`, `markdown`, or `json`).
+- **MV3 Session Persistence**: Stores active tab sessions in `chrome.storage.session` (`active-session:<tabId>`) so service-worker restarts recover pinned tabs cleanly.
+- **Sequential Tab Task Queue & Locking**: Serializes requests per tab via `ContentAppAbstract.taskQueue` (120s safety timeout) and background `POLLING_SESSION` / `OCCUPIED` / `AVAILABLE` tracking.
+- **React Popup UI & In-Page HUD**: Dark-themed popup (`STANDBY`, `CONNECTED`, `INACTIVE` states) plus an injected floating HUD (`#contentAppStatus`) showing connection status, ports, and `TASK RUNNING` state.
 
 ## 🛠 Installation
 
@@ -44,10 +45,12 @@ This will watch the `apps/extension/src` directory and trigger a rebuild on ever
 
 ## 📁 Structure
 
-- `src/app-ui`: The React-based popup interface.
-- `src/background`: Background service workers handling communication.
-- `src/inject`: Scripts injected into ChatGPT/Perplexity pages to automate interactions.
-- `manifest.json`: Extension configuration and permissions.
+- `src/app-ui`: React + Tailwind popup interface (`App`, `PortSetting`, `Disconnect`, `UnsupportedPage`, `useSession`, `useEventWindow`).
+- `src/background.ts`: MV3 background service worker managing tab sessions (`chrome.storage.session`) and tab occupation state.
+- `src/inject.ts`: Content script entry point initializing platform adapters and WebSocket reconnection.
+- `src/content`: Platform adapters (`openai`, `claude`, `gemini`, `perplexity`) extending `ContentAppAbstract`.
+- `src/common/html-decoder`: `DecoderPlain`, `DecoderMarkdown`, and `DecoderJson` DOM extractors.
+- `manifest.json`: Extension MV3 configuration and host permissions.
 
 ## 🔧 Configuration
 

@@ -1,11 +1,17 @@
-# interfaces
+# `@lib/interfaces` (`packages/interfaces`)
 
-This library was generated with [Nx](https://nx.dev).
+Shared TypeScript event enums and payload interfaces used across `apps/extension` and `apps/gpt-auto-api`.
 
-## Building
+## Exports (`src/index.ts`)
 
-Run `nx build interfaces` to build the library.
+- **`CommuteEvent`** (`src/events/commute-event.ts`): WebSocket handshake & chat events (`register`, `register_response`, `chat`, `chat_response`).
+- **`ConnectWindowEnum`** (`src/events/window-events.ts`): Chrome extension popup ↔ background ↔ content-script messages (`SET_PORTS`, `DISCONNECT`, `DISCONNECTED`, `NEW_SESSION`, `GET_SESSION`, `GET_TAB_ID`, `POLLING_SESSION`, `OCCUPIED`, `AVAILABLE`).
+- **`TabSession`** (`src/events/window-events.ts`): `{ tabId: number; apiPort: number; socketPort: number }`.
+- **`WSPayload<T>`** (`src/events/socket-event.ts`): `{ type: string; data?: T }`.
 
-## Running unit tests
+## Building & Testing
 
-Run `nx test interfaces` to execute the unit tests via [Jest](https://jestjs.io).
+```bash
+nx build interfaces
+nx test interfaces
+```

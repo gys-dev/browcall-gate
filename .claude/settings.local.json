@@ -1,6 +1,15 @@
 {
+  "permissions": {
+    "allow": [
+      "mcp__knowns__initial"
+    ]
+  },
+  "enableAllProjectMcpServers": true,
   "enabledMcpjsonServers": [
-    "knowns"
+    "knowns",
+    "browcall"
   ],
-  "enableAllProjectMcpServers": true
+  "enabledPlugins": {
+    "feature-dev@claude-plugins-official": true
+  }
 }

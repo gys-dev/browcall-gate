@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge" alt="License" />
 </p>
 
-GPT Inner Call is a monorepo project designed to bridge the gap between AI chat interfaces (like ChatGPT and Perplexity), automated workflows, and local Model Context Protocol (MCP) servers.
+GPT Inner Call is a monorepo project designed to bridge AI chat interfaces (ChatGPT, Claude, Gemini, and Perplexity), automated workflows, and local Model Context Protocol (MCP) servers.
 
 <p align="center">
   <img src="resource/run.gif" alt="Browcall Demo">
@@ -33,14 +33,21 @@ GPT Inner Call is a monorepo project designed to bridge the gap between AI chat 
 The project is organized as a monorepo using [Nx](https://nx.dev/):
 
 ### 🧩 Apps
-- **[Browcall Extension](./apps/extension)**: A browser extension (Manifest V3) that injects logic into AI chat platforms (ChatGPT, Perplexity) to facilitate automated interactions.
-- **[GPT Auto API](./apps/gpt-auto-api)**: A Node.js backend server that exposes an OpenAI-compatible `/v1/chat/completions` endpoint. It communicates with the browser extension to execute requests and retrieve responses.
-- **[MCP Gateway](./apps/mcp-gateway)**: Remote MCP proxy and routing server that exposes an MCP endpoint (`/mcp`) for GPT/clients and accepts WebSocket connections from Local MCP Bridges.
-- **[Interface CLI](./apps/interface-cli)**: CLI launcher tool (`browcall`) to manage and quick-start all backend services (`gpt-auto-api`, `mcp-gateway`, `local-mcp-bridge`). Publishable to NPM as `@ducy23061999/browcall-cli`.
+- **[Browcall Extension](./apps/extension)**: Chrome Manifest V3 extension that automates live AI chat tabs (`chatgpt.com`, `claude.ai`, `gemini.google.com`, `perplexity.ai`) with a React popup UI, MV3 session persistence, and an in-page HUD.
+- **[GPT Auto API](./apps/gpt-auto-api)**: Express + WebSocket server exposing OpenAI (`/v1/chat/completions`), Anthropic (`/v1/messages`), and live SSE (`/sse`, `/v1/sse`, `/v1/chat/sse`) endpoints backed by pinned browser tabs.
+- **[MCP Gateway](./apps/mcp-gateway)**: Remote MCP proxy and workspace-aware router exposing Streamable HTTP (`/mcp`) and SSE (`/sse`, `/messages`) endpoints for AI clients over WebSocket connections from Local MCP Bridges.
+- **[Local MCP Bridge](./apps/local-mcp-bridge)**: Lightweight Node.js/TypeScript daemon connecting local stdio MCP servers (such as `@modelcontextprotocol/server-filesystem` and `mcp-server-commands`) to the MCP Gateway via outbound WebSocket.
+- **[Interface CLI](./apps/interface-cli)**: CLI launcher (`browcall`) to manage and quick-start `gpt-auto-api`, `mcp-gateway`, and `local-mcp-bridge` (with optional ngrok tunneling). Publishable to NPM as `@ducy23061999/browcall-cli`.
+- **[Desktop App](./apps/desktop-app)**: Electron + React control center to manage `gpt-auto-api`, `mcp-gateway`, and multiple `local-mcp-bridge` instances via `interface-cli`, with System Tray background mode and macOS/Linux boot auto-start.
 
 ### 📦 Packages
-- **[n8n-nodes-browcall-gate](https://github.com/gys-dev/n8n-nodes-browcall-gate)**: Custom n8n nodes to integrate Browcall directly into your automation workflows.
-- **[Interfaces](./packages/interfaces)**: Shared TypeScript definitions and interfaces used across the monorepo.
+- **[n8n-nodes-browcall-gate](./packages/n8n-nodes-browcall-gate)**: Custom n8n nodes to integrate Browcall directly into your automation workflows.
+- **[Interfaces](./packages/interfaces)**: Shared TypeScript definitions and event enums (`CommuteEvent`, `ConnectWindowEnum`, `TabSession`, `WSPayload`) used across the monorepo.
+
+### 📚 Documentation
+- **[User Guide](./docs/USERGUIDE.md)**: Installation, extension setup, CLI usage, API examples, and troubleshooting.
+- **[System Design & Architecture](./docs/DESIGN.md)**: Component architecture, protocol flows, MV3 persistence, WS queueing, and multi-bridge routing.
+- **[Claude Code & AI Agent Guide](./docs/CLAUDE_CODE_GUIDE.md)**: Step-by-step setup for Claude Code CLI, Claude Desktop, and OpenAI-compatible agents.
 
 ---
 
@@ -118,7 +125,7 @@ MCP Tool Execution
 
 - **Monorepo Management**: [Nx](https://nx.dev/)
 - **Backend**: Node.js, Express, WebSocket (`ws`)
-- **Frontend/Extension**: React, TypeScript, Vite
+- **Frontend/Desktop/Extension**: React, TypeScript, Vite, Tailwind CSS, Electron
 - **Integration**: n8n, Model Context Protocol (MCP)
 
 ---
@@ -204,24 +211,46 @@ MCP Tool Execution
   yarn publish:cli
   ```
 
+### 4. Desktop Control Center (`apps/desktop-app`)
+- **Run in development mode** (Electron + Vite + detached DevTools):
+  ```bash
+  npm run serve:desktop
+  ```
+- **Build standalone macOS & Linux installers** (`dist/installers/desktop-app/`):
+  ```bash
+  npm run package:desktop:mac     # .dmg & .zip
+  npm run package:desktop:linux   # .AppImage & .deb
+  ```
+  See [apps/desktop-app/README.md](./apps/desktop-app/README.md) for system tray, `launchd` (macOS), and `systemd --user` (Linux) boot auto-start details.
+
 ---
 
 ## ⚙️ Local MCP Bridge Configuration
 
-Create an `mcp-config.json` file in the root directory (see [`mcp-config.sample.json`](./mcp-config.sample.json)):
+Create an `mcp-config.json` file in the root directory (see [`mcp-config.sample.json`](./mcp-config.sample.json)), or generate one automatically with `browcall generate-config --project-dir /path/to/project`:
 
 ```json
 {
   "gatewayUrl": "ws://localhost:8768",
-  "bridgeId": "mac-local-bridge",
-  "clientName": "Local Mac MCP Bridge",
+  "workspaceId": "example",
+  "bridgeId": "example",
+  "clientName": "example",
   "mcpServers": {
     "filesystem": {
-      "command": "npx",
+      "command": "npm",
       "args": [
-        "-y",
+        "exec",
+        "--yes",
         "@modelcontextprotocol/server-filesystem",
         "/Users/me/projects"
+      ]
+    },
+    "mcp-server-commands": {
+      "command": "/bin/zsh",
+      "args": [
+        "-i",
+        "-c",
+        "npx mcp-server-commands"
       ]
     }
   }
@@ -232,32 +261,39 @@ Create an `mcp-config.json` file in the root directory (see [`mcp-config.sample.
 
 ## 📖 API Documentation
 
+### OpenAI Chat Completions
+- **Endpoint**: `POST /v1/chat/completions` (Port `8766`)
+- **Description**: OpenAI-compatible chat completions with optional `stream: true` (`chat.completion.chunk` SSE) and `outputFormat` (`markdown`, `plain`, `json`; default `markdown`).
+
 ### Claude Code (Anthropic Messages API)
 - **Endpoint**: `POST /v1/messages` (Port `8766`)
-- **Description**: Anthropic Messages API specification for Claude Code CLI integration (`ANTHROPIC_BASE_URL=http://localhost:8766`).
+- **Description**: Anthropic Messages API specification for Claude Code CLI integration (`ANTHROPIC_BASE_URL=http://localhost:8766`). Caches initial system/user context per browser WebSocket connection, fast-paths `json_schema` topic classifiers, and writes request/message CSV logs under `logs/`.
 
 ### Live SSE Streaming
-- **Endpoint**: `GET /sse` or `POST /sse` (Port `8766`)
-- **Description**: Real-time live rendering streaming deltas via Server-Sent Events.
+- **Endpoint**: `GET /sse`, `POST /sse`, `/v1/sse`, or `/v1/chat/sse` (Port `8766`)
+- **Description**: Real-time live rendering streaming deltas via Server-Sent Events (`connected`, `delta`, `stop`, `error`).
+
+### GPT Auto API Health & Connections
+- **Endpoints**: `GET /health`, `GET /connections` (Port `8766`)
+- **Description**: Returns service uptime, HTTP/WS ports, and live pinned Chrome Extension WebSocket tab states (`id`, `readyState`, `contextInitialized`, `inFlightCount`, `queuedCount`).
 
 ### MCP Gateway
-- **Endpoint**: `POST /mcp` & `GET /sse` (Port `8767`)
-- **Description**: Forwards JSON-RPC 2.0 MCP requests (`tools/list`, `tools/call`, `initialize`, `ping`) to connected Local MCP Bridges with workspace-aware routing.
-- **Workspace selection**: `workspaceId` query parameter or `x-workspace-id` header.
-- **Health Check**: `GET /health` includes active bridge and workspace information.
-- **Connected Bridges & Tools**: `GET /bridges`
+- **Endpoints**: `POST/GET/DELETE /mcp` (Streamable HTTP) & `GET /sse` + `POST /messages` (SSE transport) on Port `8767`
+- **Description**: Forwards JSON-RPC 2.0 MCP requests (`tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`, `initialize`, `ping`) to connected Local MCP Bridges with workspace-aware routing.
+- **Workspace selection**: `workspaceId` query parameter or `x-workspace-id` header (optional `bridgeId` / `x-bridge-id`).
+- **Health Check**: `GET /health` includes active bridge and workspace summaries.
+- **Connected Bridges & Tools**: `GET /bridges` returns registered bridges and disambiguated aggregated tools.
 
 ### Multi-bridge verification
 
-The project includes an end-to-end test covering concurrent bridge connections, duplicate bridge IDs, workspace routing, tool aggregation, and collision disambiguation:
+The project includes end-to-end tests covering single-bridge MCP flow as well as concurrent bridge connections, duplicate bridge IDs, workspace routing, tool aggregation, and collision disambiguation:
 
 ```bash
-yarn ts-node scripts/test-multi-bridge-e2e.ts
+npx ts-node scripts/test-mcp-e2e.ts
+npx ts-node scripts/test-multi-bridge-e2e.ts
 ```
 
-The verification currently passes with three concurrent bridge connections, including two connections registered with the same `bridgeId`.
-
-For step-by-step setup guides, see the [Claude Code & AI Agent Guide](./docs/CLAUDE_CODE_GUIDE.md).
+For step-by-step setup guides, see the [User Guide](./docs/USERGUIDE.md), [System Design](./docs/DESIGN.md), and [Claude Code & AI Agent Guide](./docs/CLAUDE_CODE_GUIDE.md).
 
 ---
 

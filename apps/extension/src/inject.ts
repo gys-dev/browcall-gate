@@ -9,6 +9,7 @@ import { PerplexityContentApp } from "./content/perplexity/index";
 import { ClaudeContentApp } from "./content/claude";
 import { CommuteEvent, ConnectWindowEnum, TabSession } from "interfaces";
 import { getTabSession } from "./common/window-session";
+import { flashMatchedElements, SelectorPickerOverlay } from "./content/selector-picker";
 
 
 /* -------------------- bootstrap (content-script safe) -------------------- */
@@ -21,7 +22,7 @@ let websocket: WebSocket;
 
 chrome.storage.sync.set({ 'socketStatus': 'disconnected' })
 
-let app: ContentAppAbstract;
+let app: ContentAppAbstract | null = null;
 switch (appName) {
     case Host.PerplexityAI:
         app = new PerplexityContentApp();
@@ -47,6 +48,12 @@ switch (appName) {
         break;
 }
 
+if (app) {
+    void app.loadSelectors();
+}
+
+let pickerOverlay: SelectorPickerOverlay | null = null;
+
 persistConnect();
 
 /* -------------------- handle status event (content-script safe) -------------------- */
@@ -70,7 +77,7 @@ const onMessageSessionReceive = (eventMessage: MessageEvent, payload: Record<str
 
                 }
             })
-            app.retrieveInternalTabSession()
+            app?.retrieveInternalTabSession()
             break;
         }
         default:
@@ -83,28 +90,37 @@ function connect(connectProps: SessionPayload) {
 
     WSSingleton.setSingletonPort(socketPort);
     websocket = WSSingleton.getSocket();
-    WSSingleton.onOpen((event) => {
+    const handleOpen = (event?: Event) => {
         log("On connect event", event)
-        app.init()
+        app?.init()
         showOverlay(true)
 
         log("send event", websocket)
         websocket.send(JSON.stringify({
             type: CommuteEvent.Register,
-            data: tabId
+            data: {
+                tabId,
+                host: appName,
+                url: window.location.href,
+                title: document.title,
+            }
         }))
-
 
         chrome.storage.sync.set({ 'socketStatus': 'connected' })
 
         updateStatus(
-            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            document.querySelector("#contentAppStatus")!,
+            document.querySelector<HTMLElement>("#contentAppStatus"),
             apiPort,
             socketPort,
             'connected'
         )
-    })
+    };
+
+    if (websocket.readyState === WebSocket.OPEN) {
+        handleOpen();
+    } else {
+        WSSingleton.onOpen(handleOpen);
+    }
 
     WSSingleton.onClose((event) => {
         showOverlay(false)
@@ -134,7 +150,7 @@ async function persistConnect() {
     }
 }
 
-chrome.runtime.onMessage.addListener((event) => {
+chrome.runtime.onMessage.addListener((event, _sender, sendResponse) => {
     switch (event.source) {
         case ConnectWindowEnum.SetPorts: {
             // const { tabId, socketPort, apiPort } = event.payload;
@@ -149,8 +165,7 @@ chrome.runtime.onMessage.addListener((event) => {
             log("disconnect requirement")
             showOverlay(false)
             updateStatus(
-                // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-                document.querySelector("#contentAppStatus")!,
+                document.querySelector<HTMLElement>("#contentAppStatus"),
                 0,
                 0,
                 'disconnected'
@@ -161,6 +176,44 @@ chrome.runtime.onMessage.addListener((event) => {
             break;
 
         }
+
+        case ConnectWindowEnum.StartSelectorPicker: {
+            if (appName) {
+                if (!pickerOverlay) {
+                    pickerOverlay = new SelectorPickerOverlay(appName, event.payload?.fieldKey);
+                }
+                void pickerOverlay.open(event.payload?.fieldKey);
+                sendResponse({ ok: true });
+            } else {
+                sendResponse({ ok: false, error: 'Unsupported host' });
+            }
+            break;
+        }
+
+        case ConnectWindowEnum.StopSelectorPicker: {
+            pickerOverlay?.close();
+            pickerOverlay = null;
+            sendResponse({ ok: true });
+            break;
+        }
+
+        case ConnectWindowEnum.TestSelectors: {
+            if (!app) {
+                sendResponse({ ok: false, results: [] });
+                break;
+            }
+            sendResponse({ ok: true, host: appName, results: app.testSelectors() });
+            break;
+        }
+
+        case ConnectWindowEnum.HighlightSelector: {
+            const count = event.payload?.selector
+                ? flashMatchedElements(event.payload.selector)
+                : 0;
+            sendResponse({ ok: true, count });
+            break;
+        }
+
         default:
     }
 });

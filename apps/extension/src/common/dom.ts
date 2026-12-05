@@ -1,10 +1,85 @@
 import { ConnectState } from "./interface";
 
+export const STATUS_COLORS: Record<ConnectState, string> = {
+    connected: '#10b981',
+    connecting: '#f59e0b',
+    error: '#ef4444',
+    disconnected: '#64748b',
+};
+
+const OVERLAY_ID = 'contentAppStatus';
+const STYLE_LINK_ID = 'browcall-hud-style';
+
+function buildOverlayMarkup(): string {
+    return `
+        <div class="browcall-hud">
+            <div class="hud-header">
+                <div class="hud-title-wrap">
+                    <span class="hud-dot" id="hudStatusDot"></span>
+                    <span class="hud-title">Browcall</span>
+                </div>
+                <span class="hud-status-badge" id="statusColumn">DISCONNECTED</span>
+            </div>
+            <div class="hud-divider"></div>
+            <div class="hud-metrics">
+                <div class="hud-chip">
+                    <span class="hud-chip-label">PORT</span>
+                    <span class="hud-chip-value" id="portValue">0</span>
+                </div>
+                <div class="hud-chip">
+                    <span class="hud-chip-label">WS</span>
+                    <span class="hud-chip-value" id="sockValue">0</span>
+                </div>
+            </div>
+            <div class="hud-occupied-badge hud-hidden" id="hudOccupiedBadge">
+                <span class="hud-occupied-dot"></span>
+                <span>TASK RUNNING</span>
+            </div>
+        </div>
+    `;
+}
+
+/**
+ * Ensures the Browcall HUD stylesheet and #contentAppStatus element exist
+ * once in the DOM, surviving SPA body hydration and reconnects.
+ */
+export function ensureStatusOverlay(): HTMLElement | null {
+    if (typeof document === 'undefined') return null;
+
+    const existing = document.getElementById(OVERLAY_ID);
+    if (existing) {
+        return existing;
+    }
+
+    const mountTarget = document.documentElement || document.body;
+    if (!mountTarget) return null;
+
+    if (document.head && !document.getElementById(STYLE_LINK_ID)) {
+        const link = document.createElement('link');
+        link.id = STYLE_LINK_ID;
+        link.rel = 'stylesheet';
+        link.type = 'text/css';
+        if (typeof chrome !== 'undefined' && chrome.runtime?.getURL) {
+            link.href = chrome.runtime.getURL('./assets/inject-style.css');
+        }
+        document.head.appendChild(link);
+    }
+
+    const insertedDom = document.createElement('div');
+    insertedDom.id = OVERLAY_ID;
+    insertedDom.style.display = 'none';
+    insertedDom.setAttribute('aria-hidden', 'true');
+    insertedDom.innerHTML = buildOverlayMarkup();
+    mountTarget.appendChild(insertedDom);
+    return insertedDom;
+}
+
 export function showOverlay(showStatus: boolean) {
-    const overlay = document.getElementById('contentAppStatus');
+    const overlay = showStatus
+        ? ensureStatusOverlay()
+        : document.getElementById(OVERLAY_ID);
 
     if (!overlay) {
-        console.warn('[contentAppStatus] Overlay not found');
         return;
     }
 
@@ -29,22 +104,43 @@ export function updateCellValue(
 }
 
 export function updateStatus(
-    container: HTMLElement,
+    container: HTMLElement | null,
     port: number,
     socket: number,
     status: ConnectState
 ) {
-    switch(status) {
-        case 'connected':
-            container.style.borderColor = "#008236"
-            break
-        case 'error':
-            container.style.borderColor = "#e7000b"
-            break;
-        default:
-            container.style.borderColor = "#4a5565"
+    const target =
+        container ||
+        (status === 'connected' ? ensureStatusOverlay() : document.getElementById(OVERLAY_ID));
+    if (!target) return;
+
+    const color = STATUS_COLORS[status] || STATUS_COLORS.disconnected;
+
+    const hudCard = target.querySelector<HTMLElement>('.browcall-hud') || target;
+    hudCard.style.borderColor = color;
+
+    const dot = target.querySelector<HTMLElement>('#hudStatusDot') || target.querySelector<HTMLElement>('.hud-dot');
+    if (dot) {
+        dot.style.backgroundColor = color;
+        if (status === 'connected') {
+            dot.classList.add('hud-dot--pulse');
+        } else {
+            dot.classList.remove('hud-dot--pulse');
+        }
     }
-    updateCellValue(container, 'portValue', port);
-    updateCellValue(container, 'sockValue', socket);
-    updateCellValue(container, 'statusColumn', status);
+
+    updateCellValue(target, 'portValue', port);
+    updateCellValue(target, 'sockValue', socket);
+    updateCellValue(target, 'statusColumn', status.toUpperCase());
+}
+
+export function setOccupied(occupied: boolean) {
+    const badge = document.getElementById('hudOccupiedBadge');
+    if (!badge) return;
+
+    if (occupied) {
+        badge.classList.remove('hud-hidden');
+    } else {
+        badge.classList.add('hud-hidden');
+    }
 }

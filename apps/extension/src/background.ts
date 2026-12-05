@@ -1,5 +1,6 @@
 import { ConnectWindowEnum, TabSession } from "interfaces";
 import { log } from "./common/utils";
+import { groupTabByApiPort, ungroupTab } from "./common/tab-group";
 
 // tab -> session
 const activeSession = new Map<number, TabSession>();
@@ -34,6 +35,7 @@ chrome.runtime.onMessage.addListener((event, sender, callback) => {
                 sessionMessage.set(socketPort, []);
             }
 
+            void groupTabByApiPort(tabId, Number(apiPort));
             log("New session created:", sessionMessage);
             break;
         }
@@ -55,32 +57,37 @@ chrome.runtime.onMessage.addListener((event, sender, callback) => {
         }
         case ConnectWindowEnum.Disconnect: {
             const { tabId } = event.payload;
-            const session = activeSession.get(tabId);
-            if (!session) {
-                log("No active session found for tabId:", tabId);
-                return;
-            }
-
-            const { socketPort } = session;
-            activeSession.delete(tabId);
-            chrome.storage.session.remove(getSessionStorageKey(tabId));
-
-            const hasOtherTabForPort = Array.from(activeSession.values()).some(s => s.socketPort === socketPort);
-            if (!hasOtherTabForPort) {
-                sessionMessage.delete(socketPort);
-            } else {
-                const messages = sessionMessage.get(socketPort);
-                if (messages) {
-                    const remaining = messages.filter(m => m.tabId !== tabId);
-                    sessionMessage.set(socketPort, remaining);
+            const disconnectSession = async () => {
+                const session = activeSession.get(tabId) || await getStoredSession(tabId);
+                if (!session) {
+                    log("No active session found for tabId:", tabId);
+                    return;
                 }
-            }
 
-            chrome.runtime.sendMessage({ payload: { tabId }, source: ConnectWindowEnum.Disconnected })
-            chrome.tabs.sendMessage(tabId, {
-                payload: tabId,
-                source: ConnectWindowEnum.Disconnected
-            })
+                const { socketPort } = session;
+                activeSession.delete(tabId);
+                await chrome.storage.session.remove(getSessionStorageKey(tabId));
+
+                const hasOtherTabForPort = Array.from(activeSession.values()).some(s => s.socketPort === socketPort);
+                if (!hasOtherTabForPort) {
+                    sessionMessage.delete(socketPort);
+                } else {
+                    const messages = sessionMessage.get(socketPort);
+                    if (messages) {
+                        const remaining = messages.filter(m => m.tabId !== tabId);
+                        sessionMessage.set(socketPort, remaining);
+                    }
+                }
+
+                await ungroupTab(tabId);
+                chrome.runtime.sendMessage({ payload: { tabId }, source: ConnectWindowEnum.Disconnected });
+                chrome.tabs.sendMessage(tabId, {
+                    payload: tabId,
+                    source: ConnectWindowEnum.Disconnected
+                });
+            };
+
+            void disconnectSession();
             break;
         }
         case ConnectWindowEnum.GetTabId: {

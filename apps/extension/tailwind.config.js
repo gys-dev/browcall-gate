@@ -11,7 +11,30 @@ module.exports = {
     ...createGlobPatternsForDependencies(__dirname),
   ],
   theme: {
-    extend: {},
+    extend: {
+      colors: {
+        hud: {
+          bg: '#0b0f17',
+          panel: '#111827',
+          border: '#1f2937',
+          accent: '#06b6d4',
+          success: '#10b981',
+          warning: '#f59e0b',
+          danger: '#ef4444',
+          muted: '#64748b',
+        },
+      },
+      fontFamily: {
+        mono: [
+          'ui-monospace',
+          'SFMono-Regular',
+          'Menlo',
+          'Monaco',
+          'Consolas',
+          'monospace',
+        ],
+      },
+    },
   },
   plugins: [],
 };

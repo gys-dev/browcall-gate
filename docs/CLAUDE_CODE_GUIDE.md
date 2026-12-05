@@ -6,17 +6,19 @@ This guide explains how to configure and connect **Claude Code CLI**, **Claude D
 
 ## 1. Using Browcall as LLM Provider for Claude Code CLI
 
-Claude Code CLI uses the Anthropic Messages API (`POST /v1/messages`) to interact with language models. `gpt-auto-api` provides full compatibility with this specification, routing requests directly to live browser sessions (ChatGPT, Perplexity, Gemini).
+Claude Code CLI uses the Anthropic Messages API (`POST /v1/messages`) to interact with language models. `gpt-auto-api` provides full compatibility with this specification, routing requests directly to live browser sessions (**ChatGPT**, **Claude**, **Gemini**, **Perplexity**).
+
+> **Note:** `gpt-auto-api` caches `system` + initial user context per browser WebSocket connection so follow-up turns only send the latest user message, and fast-paths `json_schema` topic classifier requests locally. Detailed request/message telemetry is written to `logs/claude-requests.csv` and `logs/claude-messages.csv`.
 
 ### Step-by-Step Configuration
 
-1. **Start the GPT Auto API Server**:
+1. **Start the GPT Auto API Server** (and pin a supported browser tab via the Browcall Chrome Extension):
    ```bash
-   yarn start:api
-   # or
    yarn serve
+   # or via CLI:
+   npx @ducy23061999/browcall-cli@latest start --api
    ```
-   *Default URL*: `http://localhost:8766`
+   *Default URL*: `http://localhost:8766` (Extension WebSocket: `ws://localhost:8765`)
 
 2. **Configure Environment Variables**:
    Set `ANTHROPIC_BASE_URL` to point to `gpt-auto-api`:
@@ -35,7 +37,10 @@ Claude Code CLI uses the Anthropic Messages API (`POST /v1/messages`) to interac
 
 ## 2. Using MCP Gateway with Claude Code & Claude Desktop
 
-You can expose local MCP tools to Claude Code or Claude Desktop through `mcp-gateway`.
+You can expose local MCP tools to Claude Code or Claude Desktop through `mcp-gateway` (over Streamable HTTP `/mcp` or SSE `/sse`).
+
+### Workspace-Scoped Endpoint Selection
+To target a specific local project bridge when multiple bridges are connected, pass `?workspaceId=<workspace_id>` in the URL (or set the `x-workspace-id` HTTP header).
 
 ### Local Setup (Direct SSE)
 
@@ -49,7 +54,7 @@ In your Claude config file (`~/.claude.json` or `claude_desktop_config.json`):
       "args": [
         "-y",
         "@modelcontextprotocol/server-remote",
-        "http://localhost:8767/sse"
+        "http://localhost:8767/sse?workspaceId=my_project"
       ]
     }
   }
@@ -58,7 +63,7 @@ In your Claude config file (`~/.claude.json` or `claude_desktop_config.json`):
 
 ### Remote / Public Setup (via Ngrok)
 
-If you are running `mcp-gateway` behind ngrok (e.g. `ngrok http http://localhost:8767`):
+If you are running `mcp-gateway` with ngrok (enabled by default in `browcall start --all`, or via `ngrok http http://localhost:8767`):
 
 ```json
 {
@@ -74,6 +79,8 @@ If you are running `mcp-gateway` behind ngrok (e.g. `ngrok http http://localhost
   }
 }
 ```
+
+For Streamable HTTP MCP clients, use `http://localhost:8767/mcp` (or `https://your-ngrok-subdomain.ngrok-free.app/mcp`).
 
 ---
 

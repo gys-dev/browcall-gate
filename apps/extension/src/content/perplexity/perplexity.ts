@@ -1,33 +1,19 @@
-
 import { log, sleep, cleanText } from "../../common/utils";
-import { WSSingleton } from "../../common/ws-singleton";
 import { Citation } from "../perplexity/interface";
 import { ContentAppAbstract } from "../content.abstract";
-import { StartPayload } from '../../common/interface';
-import { WSPayload } from "interfaces";
+import { Host, StartPayload } from '../../common/interface';
+import { DEFAULT_SELECTORS } from '../../common/selectors';
 
 export class PerplexityContentApp extends ContentAppAbstract {
-    static SELECTORS = {
-        input: '#ask-input',
-        followUpInput: 'textarea[placeholder*="follow"]',
-        submitButton: 'button[aria-label="Submit"]',
-        stopButton: 'button[aria-label*="Stop"]',
-        responseContainer: '.prose',
-        newThreadButton: 'button[data-testid="sidebar-new-thread"]',
-        searchMode: 'radio[aria-label="Search"]',
-        researchMode: 'radio[aria-label="Research"]',
-        labsMode: 'radio[aria-label="Labs"]',
-    } as const;
+    readonly host = Host.PerplexityAI;
 
-
-
-    getSelectors() {
-        return PerplexityContentApp.SELECTORS;
+    constructor() {
+        super();
+        this.selectors = { ...DEFAULT_SELECTORS[Host.PerplexityAI] };
     }
 
-
     async extractResponseText(): Promise<{ text: string; citations: Citation[] }> {
-        const prose = document.querySelector(PerplexityContentApp.SELECTORS.responseContainer);
+        const prose = this.queryFirst('responseContainer');
         if (!prose) return { text: '', citations: [] };
 
         let fullText = '';
@@ -65,23 +51,15 @@ export class PerplexityContentApp extends ContentAppAbstract {
         return { text: cleanText(fullText.trim()), citations };
     }
 
-
     isResponseComplete(): boolean {
-        const stop =
-            document.querySelector<HTMLButtonElement>(PerplexityContentApp.SELECTORS.stopButton) ||
-            document.querySelector<HTMLButtonElement>('button[aria-label*="Stop generating"]');
-
+        const stop = this.queryFirst('stopButton') as HTMLButtonElement | null;
         if (stop && !stop.disabled) return false;
 
-        return Boolean(
-            document.querySelector('button[aria-label="Copy"]') ||
-            document.querySelector('button[data-testid="share-button"]') ||
-            document.querySelector('button[aria-label="Rewrite"]') ||
-            document.querySelector('button[aria-label="Helpful"]')
-        );
+        return Boolean(this.queryFirst('completeIndicators'));
     }
 
     init() {
+        void this.loadSelectors();
         // Wait for page to load
         if (document.readyState === "loading") {
             document.addEventListener("DOMContentLoaded", () => this.setupUI());
@@ -89,7 +67,6 @@ export class PerplexityContentApp extends ContentAppAbstract {
             this.setupUI();
         }
     }
-
 
     connect() {
         super.connect();
@@ -100,19 +77,13 @@ export class PerplexityContentApp extends ContentAppAbstract {
 
         if (mode) await this.setMode(mode);
 
-        const newThread =
-            document.querySelector<HTMLButtonElement>(PerplexityContentApp.SELECTORS.newThreadButton);
-
+        const newThread = this.queryFirst('newThreadButton') as HTMLButtonElement | null;
         newThread?.click();
         await sleep(1200);
 
         const input =
-            document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
-                PerplexityContentApp.SELECTORS.followUpInput
-            ) ||
-            document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
-                PerplexityContentApp.SELECTORS.input
-            );
+            (this.queryFirst('followUpInput') as HTMLInputElement | HTMLTextAreaElement | null) ||
+            (this.queryFirst('input') as HTMLInputElement | HTMLTextAreaElement | null);
 
         if (!input) {
             log('Input not found');
@@ -139,25 +110,22 @@ export class PerplexityContentApp extends ContentAppAbstract {
         this.observe();
     }
 
-
     async setMode(mode: StartPayload['mode']) {
         if (!mode) return;
 
         const map = {
-            Search: PerplexityContentApp.SELECTORS.searchMode,
-            Research: PerplexityContentApp.SELECTORS.researchMode,
-            Labs: PerplexityContentApp.SELECTORS.labsMode,
+            Search: 'searchMode',
+            Research: 'researchMode',
+            Labs: 'labsMode',
         } as const;
 
-        const el =
-            document.querySelector<HTMLInputElement>(map[mode]);
+        const el = this.queryFirst(map[mode]) as HTMLInputElement | null;
 
         if (el && !el.checked) {
             el.click();
             await sleep(400);
         }
     }
-
 
     observe() {
         let lastLen = 0;

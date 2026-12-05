@@ -20,12 +20,12 @@ The MCP Gateway bridges HTTP/SSE client connections to local stdio/process bridg
  │ MCP Gateway (Express + WebSocket Server)               │
  │                                                        │
  │  ├── HTTP API / SSE Endpoint (Port 8767)               │
- │  │   ├── POST /mcp (JSON-RPC 2.0)                      │
+ │  │   ├── POST/GET/DELETE /mcp (Streamable HTTP)        │
  │  │   ├── GET /sse & POST /messages (SSE Transport)     │
  │  │   └── GET /health, GET /bridges                     │
  │  │                                                     │
  │  └── WebSocket Server (Port 8768)                      │
- │      └── Bridge Manager: Map<bridgeId, LocalBridge>    │
+ │      └── Bridge Manager: Map<connectionId, Bridge>     │
  └───────────────────────────┬────────────────────────────┘
                              │  Outbound WebSocket (/ws)
                              ▼
@@ -66,11 +66,12 @@ Following the MCP Server specification, the Gateway supports the core MCP primit
 
 | Capability | Supported | Description |
 | :--- | :---: | :--- |
-| **Tools** (`tools/list`, `tools/call`) | ✅ | Discovers & executes functions on remote local bridges (e.g., `read_file`, `write_file`) |
+| **Tools** (`tools/list`, `tools/call`) | ✅ | Discovers & executes functions on remote local bridges with collision disambiguation (`<workspaceId>__<tool>`) |
 | **Resources** (`resources/list`, `resources/read`) | ✅ | Reads remote file resources or static data streams |
 | **Prompts** (`prompts/list`, `prompts/get`) | ✅ | Fetches parameterized prompt templates from local MCP servers |
+| **Workspace-Aware Multi-Bridge Routing** | ✅ | Scopes discovery and calls via `?workspaceId=` / `x-workspace-id` (or `bridgeId` / `x-bridge-id`) across concurrent bridges |
 | **Server-Sent Events (SSE)** | ✅ | Establishes persistent server-to-client event stream via `SSEServerTransport` |
-| **Streamable HTTP / JSON-RPC** | ✅ | Standard POST endpoint (`/mcp`) for stateless JSON-RPC 2.0 method calls |
+| **Streamable HTTP / JSON-RPC** | ✅ | `POST/GET/DELETE /mcp` (`StreamableHTTPServerTransport` via `mcp-session-id`, plus stateless JSON-RPC POST) |
 
 ---
 
@@ -86,9 +87,10 @@ apps/mcp-gateway/
     ├── main.ts             # Server entry point (Express + WebSocket setup)
     ├── types.ts            # MCP JSON-RPC & Bridge TypeScript definitions
     ├── routes/
-    │   └── mcp.ts          # Express router (/mcp, /bridges, /health)
+    │   └── mcp.ts          # Express router (/mcp, /sse, /messages, /bridges, /health)
     └── services/
-        └── bridge-manager.ts # Bridge registry & request correlator
+        ├── bridge-manager.ts # Workspace-aware bridge registry & request correlator
+        └── mcp-server.ts     # @modelcontextprotocol/sdk Server factory
 ```
 
 ---
@@ -263,8 +265,9 @@ Returns gateway status and connected bridge metrics:
   "activeBridgesCount": 1,
   "bridges": [
     {
-      "bridgeId": "mac-local-bridge",
-      "clientName": "Local Mac MCP Bridge",
+      "bridgeId": "gpt_inner_call",
+      "workspaceId": "gpt_inner_call",
+      "clientName": "gpt_inner_call Bridge",
       "connectedAt": "2026-08-15T15:40:47.438Z",
       "toolsCount": 14
     }

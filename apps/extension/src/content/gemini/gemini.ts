@@ -1,44 +1,28 @@
 import { log, sleep } from '../../common/utils';
-import { WSSingleton } from '../../common/ws-singleton';
 import { ContentAppAbstract } from '../content.abstract';
-import { StartPayload } from '../../common/interface';
-import { Decoder } from '../../common/html-decoder/base';
+import { Host, StartPayload } from '../../common/interface';
+import { DEFAULT_SELECTORS } from '../../common/selectors';
 import { DecoderPlain } from '../../common/html-decoder/decoder-plain';
 import { DecoderMarkdown } from '../../common/html-decoder/decoder-markdown';
 import { DecoderJson } from '../../common/html-decoder/decoder-json';
-import { ConnectWindowEnum, WSPayload } from 'interfaces';
 
 export class GeminiContentApp extends ContentAppAbstract {
-    getSelectors(): Record<string, string> {
-        return {
-            response: 'message-content.ng-star-inserted:nth-last-child(1)',
-            input: '.text-input-field_textarea',
-            inputP: '.text-input-field_textarea p',
-            composingBtn: 'gem-icon-button.send-button',
-            composingState: '[data-mat-icon-name="stop"]',
-            ignoreClasses: '.bg-token-sidebar-surface-primary > :first-child, .select-none.py-1, .code-block-decoration',
-            agentBlockImage: '.agent-turn:nth-last-child(1) img'
-            // Add more selectors as needed
-        };
+    readonly host = Host.Gemini;
+
+    constructor() {
+        super();
+        this.selectors = { ...DEFAULT_SELECTORS[Host.Gemini] };
     }
 
-
     getLastResponse() {
-        let selector = '';
-
-        if (this.outputFormat === 'image') {
-            selector = this.getSelectors().agentBlockImage;
-        } else {
-            selector = this.getSelectors().response;
-        }
-
-        const responseEls = document.querySelectorAll(selector);
-        const latestElement = responseEls?.[responseEls.length - 1];
-        return latestElement;
+        const key = this.outputFormat === 'image' ? 'agentBlockImage' : 'response';
+        const responseEls = this.queryAll(key);
+        return responseEls[responseEls.length - 1];
     }
 
     removeIgnoredClasses(rootEl: Element): Element {
-        const ignoreSelector = this.getSelectors().ignoreClasses;
+        const ignoreSelector = this.getSelector('ignoreClasses');
+        if (!ignoreSelector) return rootEl;
         const toRemoves = rootEl.querySelectorAll(ignoreSelector);
         toRemoves.forEach(el => el.remove());
         return rootEl;
@@ -46,7 +30,6 @@ export class GeminiContentApp extends ContentAppAbstract {
 
     async extractResponseText(): Promise<{ text: string; citations: any[] }> {
         const responseEl = this.getLastResponse();
-
 
         if (!responseEl) {
             return { text: '', citations: [] };
@@ -80,40 +63,47 @@ export class GeminiContentApp extends ContentAppAbstract {
                 return { text: '', citations: [] };
             }
         }
-
-
     }
 
     isResponseComplete(): boolean {
-        const composingState = document.querySelector(this.getSelectors().composingState);
-        const latestElement = this.getLastResponse()?.parentElement?.parentElement;
-
+        const composingState = this.queryFirst('composingState');
         if (!composingState) {
-            return true
+            return true;
         }
         return false;
     }
 
-    async setMode(mode: any): Promise<void> {
+    async setMode(_mode: any): Promise<void> {
         // TODO: Implement mode switching if Gemini UI supports it
         // Otherwise, leave as a no-op
     }
 
     async start(payload: StartPayload): Promise<void> {
-        const { text, outputFormat, uuid } = payload;
+        const { text, outputFormat } = payload;
         this.outputFormat = outputFormat || 'plain';
-        const inputEl = document.querySelector<HTMLInputElement>(this.getSelectors().inputP);
+        const inputEl = (this.queryFirst('inputP') || this.queryFirst('input')) as HTMLElement | null;
 
-        if (inputEl) {
-            inputEl.textContent = text;
-            inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-            await sleep(500); // slight delay to ensure input is registered
+        if (!inputEl) {
+            log('Gemini input not found');
+            this.finishTask();
+            return;
+        }
 
-            const submitBtn = document.querySelector<HTMLButtonElement>(this.getSelectors().composingBtn);
-            log("submit", submitBtn)
-            if (!submitBtn) return;
+        inputEl.textContent = text;
+        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+        await sleep(500); // slight delay to ensure input is registered
 
+        const submitBtn = this.queryFirst('composingBtn') as HTMLButtonElement | null;
+        log("submit", submitBtn);
+        if (submitBtn) {
             submitBtn.click();
+        } else {
+            inputEl.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'Enter',
+                code: 'Enter',
+                bubbles: true,
+                cancelable: true,
+            }));
         }
         log("Started observing Gemini response...");
         await sleep(200);

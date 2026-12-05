@@ -28,7 +28,10 @@ export default defineConfig({
     outDir: '../../dist/apps/extension',
     emptyOutDir: true,
     rollupOptions: {
-      input: path.resolve(__dirname, 'index.html'),
+      input: {
+        popup: path.resolve(__dirname, 'index.html'),
+        options: path.resolve(__dirname, 'options.html'),
+      },
     },
   },
 })

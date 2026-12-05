@@ -48,6 +48,24 @@ knowns search "query" --plain   # Search
 **Important:** Always read the guidelines before working on tasks.
 <!-- KNOWNS GUIDELINES END -->
 
+## Repository References
+
+See [AGENTS.md](./AGENTS.md) for monorepo layout, build/lint/test commands, and architectural invariants, plus:
+- [README.md](./README.md) — project overview and quick-start commands
+- [docs/DESIGN.md](./docs/DESIGN.md) — system architecture, protocols, and component design
+- [docs/USERGUIDE.md](./docs/USERGUIDE.md) — installation, extension setup, and usage guide
+- [docs/CLAUDE_CODE_GUIDE.md](./docs/CLAUDE_CODE_GUIDE.md) — Claude Code CLI, Claude Desktop, and MCP setup
+
+### App & Package Docs
+- [apps/extension/README.md](./apps/extension/README.md) — Chrome MV3 extension
+- [apps/gpt-auto-api/README.md](./apps/gpt-auto-api/README.md) — OpenAI/Anthropic/SSE API & WebSocket server
+- [apps/mcp-gateway/README.md](./apps/mcp-gateway/README.md) — Remote MCP proxy & workspace router
+- [apps/local-mcp-bridge/README.md](./apps/local-mcp-bridge/README.md) — Local stdio MCP bridge
+- [apps/interface-cli/README.md](./apps/interface-cli/README.md) — `browcall` CLI launcher
+- [apps/desktop-app/README.md](./apps/desktop-app/README.md) — Electron desktop service & bridge manager
+- [packages/interfaces/README.md](./packages/interfaces/README.md) — Shared event enums and payload types
+- [packages/n8n-nodes-browcall-gate/README.md](./packages/n8n-nodes-browcall-gate/README.md) — n8n community node
+
 ## Workspace-Aware Tool Execution
 
 This project may be used with multiple local MCP Bridge instances. Treat the target project as the primary semantic context for tool execution.

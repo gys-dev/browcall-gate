@@ -1,0 +1,111 @@
+{
+  "env": {
+    "MAX_MCP_OUTPUT_TOKENS": "50000"
+  },
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  },
+  "permissions": {
+    "allow": [
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git branch:*)",
+      "Bash(git stash list:*)",
+      "Bash(ls:*)",
+      "Bash(cat:*)",
+      "Bash(head:*)",
+      "Bash(tail:*)",
+      "Bash(wc:*)",
+      "Bash(grep:*)",
+      "Bash(rg:*)",
+      "Bash(find:*)",
+      "Bash(pwd)",
+      "Bash(echo:*)",
+      "Read(**)"
+    ],
+    "deny": [
+      "Bash(rm -rf /*)",
+      "Bash(rm -rf ~)",
+      "Bash(rm -rf $*)",
+      "Bash(chmod -R 777:*)",
+      "Bash(mkfs*:*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(git reset --hard:*)",
+      "Bash(git clean -fdx:*)",
+      "Bash(git filter-repo:*)",
+      "Bash(git filter-branch:*)",
+      "Bash(npm publish:*)",
+      "Bash(pnpm publish:*)",
+      "Bash(yarn publish:*)",
+      "Bash(cargo publish:*)",
+      "Read(.env)",
+      "Read(.env.*)",
+      "Read(*.env)",
+      "Read(.envrc)",
+      "Read(**/credentials.json)",
+      "Read(**/*.pem)",
+      "Read(**/*.key)",
+      "Read(**/id_rsa*)",
+      "Edit(.git/**)",
+      "Edit(**/.git/**)",
+      "Write(.env)",
+      "Write(.env.*)"
+    ],
+    "ask": [
+      "Edit(**)",
+      "Write(**)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git push:*)",
+      "Bash(git pull:*)",
+      "Bash(git rebase:*)",
+      "Bash(git merge:*)",
+      "Bash(git checkout:*)",
+      "Bash(git restore:*)",
+      "Bash(git stash:*)",
+      "Bash(npm install:*)",
+      "Bash(pnpm install:*)",
+      "Bash(yarn:*)",
+      "Bash(pip install:*)",
+      "Bash(cargo add:*)",
+      "Bash(go get:*)"
+    ],
+    "_comment_allow": "Lệnh cho phép chạy không hỏi — chỉ thêm lệnh THỰC SỰ an toàn",
+    "_comment_ask": "Lệnh phải hỏi xác nhận trước khi chạy — sửa các lệnh build/test/lint của project bạn vào đây",
+    "_comment_deny": "Lệnh CHẶN tuyệt đối — KHÔNG bao giờ chạy. Lưu ý: permission rule match TỪNG SUBCOMMAND riêng (per docs), KHÔNG match compound như 'curl | bash' — defense thật cho compound nằm ở hook PreToolUse bash_guard.py bên dưới (is_pipe_to_shell, is_dangerous_rm, is_dd_to_disk, is_fork_bomb)."
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/.claude/hooks/bash_guard.sh\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "enabledPlugins": {
+    "code-review@claude-plugins-official": true,
+    "frontend-design@minhthang-plugins": true
+  },
+  "_comment": "Settings cho project — commit vào git. Override cá nhân để vào .claude/settings.local.json (đã gitignore tự động). $schema URL cũ json.schemastore.org/claude-code-settings.json đã 404 (2026-05); Anthropic chưa publish public JSON schema cho Claude Code settings.",
+  "_comment_hooks": "Hook chạy DETERMINISTIC — KHÔNG phụ thuộc Claude nhớ rule. Reference script global ở ~/.claude/hooks/bash_guard.sh (cài qua dotclaude). Script dùng python parse JSON (không cần jq).",
+  "_comment_skill_overrides": "Tắt skill ít dùng để tiết kiệm context (Claude chỉ load khi user gọi explicit). Sửa list bên dưới nếu cần.",
+  "skillOverrides": {},
+  "_comment_excludes": "Loại CLAUDE.md trong các thư mục không cần (node_modules, vendor)",
+  "claudeMdExcludes": [
+    "**/node_modules/**/CLAUDE.md",
+    "**/vendor/**/CLAUDE.md",
+    "**/dist/**/CLAUDE.md",
+    "**/build/**/CLAUDE.md",
+    "**/.next/**/CLAUDE.md"
+  ],
+  "_comment_env": "Env var truyền vào sub-process. MAX_MCP_OUTPUT_TOKENS tăng khi MCP trả về nhiều dữ liệu."
+}

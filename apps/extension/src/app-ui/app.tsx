@@ -1,30 +1,67 @@
 import { useEffect, useState } from "react";
 import { Disconnect } from "./components/Disconnect";
 import { PortSettingsForm } from "./components/PortSetting";
-import { ConnectWindowEnum } from "interfaces"
+import { ConnectWindowEnum } from "interfaces";
 import { useSession } from "./hooks/useSession";
 import { useEventWindow } from "./hooks/useEventWindow";
-import { UnSupportPage } from "./components/UnsuportPage";
+import { UnsupportedPage } from "./components/UnsupportedPage";
+import { DeveloperTab } from "./components/DeveloperTab";
+import { Host } from "../common/interface";
 import { getApp } from "../common/utils";
+import {
+  getDeveloperMode,
+  setDeveloperMode,
+  subscribeDeveloperMode,
+} from "../common/developer-mode";
 
+type PopupTab = "session" | "developer";
 
 export function App() {
-
   const [session] = useSession();
   const [tabId, sendMessage] = useEventWindow();
+  const [activeHost, setActiveHost] = useState<Host | undefined>();
   const [isUnsupportPage, setUnsupportPage] = useState(false);
-
-
+  const [developerMode, setDevModeState] = useState(false);
+  const [activeTab, setActiveTab] = useState<PopupTab>("session");
 
   useEffect(() => {
-    chrome.tabs.query({ active: true, currentWindow: true }, tabs => {
-      const hostname = new URL(tabs[0].url!).hostname
-      setUnsupportPage(!getApp(hostname))
-    })
-  }, [])
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      try {
+        const urlStr = tabs[0]?.url;
+        if (!urlStr) {
+          setActiveHost(undefined);
+          setUnsupportPage(true);
+          return;
+        }
+        const hostname = new URL(urlStr).hostname;
+        const detected = getApp(hostname);
+        setActiveHost(detected);
+        setUnsupportPage(!detected);
+      } catch {
+        setActiveHost(undefined);
+        setUnsupportPage(true);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    void getDeveloperMode().then((enabled) => setDevModeState(enabled));
+    return subscribeDeveloperMode((enabled) => {
+      setDevModeState(enabled);
+      if (!enabled) {
+        setActiveTab("session");
+      }
+    });
+  }, []);
+
+  const toggleDeveloperMode = async () => {
+    const next = !developerMode;
+    setDevModeState(next);
+    setActiveTab(next ? "developer" : "session");
+    await setDeveloperMode(next);
+  };
 
   const handleSubmit = (socketPort: number, apiPort: number) => {
-    // Handle form submission logic here
     if (!tabId) return;
 
     chrome.tabs.sendMessage(tabId as number, {
@@ -32,29 +69,103 @@ export function App() {
       payload: {
         tabId,
         socketPort,
-        apiPort
-      }
+        apiPort,
+      },
     });
-  }
+  };
 
   const disconnect = () => {
-    if (typeof sendMessage !== 'function') return;
-    sendMessage({ source: ConnectWindowEnum.Disconnect })
-  }
+    if (typeof sendMessage !== "function") return;
+    sendMessage({ source: ConnectWindowEnum.Disconnect });
+  };
 
-  if (isUnsupportPage) {
-    return (
-      <div className=" bg-gray-200 p-4 rounded-md">
-        <UnSupportPage />
-      </div>
-    )
-  }
+  const statusDotClass = isUnsupportPage
+    ? "bg-rose-400 shadow-[0_0_8px_rgba(244,63,94,0.6)]"
+    : session
+    ? "bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.6)]"
+    : "bg-cyan-400 shadow-[0_0_8px_rgba(6,182,212,0.6)]";
 
+  const statusBadgeClass = isUnsupportPage
+    ? "bg-slate-900 border-slate-800 text-rose-400/80"
+    : session
+    ? "bg-emerald-950/60 border-emerald-800/50 text-emerald-400"
+    : "bg-slate-900 border-slate-800 text-slate-400";
+
+  const statusLabel = isUnsupportPage
+    ? "INACTIVE"
+    : session
+    ? "CONNECTED"
+    : "STANDBY";
 
   return (
-    <div className=" bg-gray-200 p-4 rounded-md">
-      <h1 className="text-lg font-medium">Browcall</h1>
-      {session ? <Disconnect session={session} onDisconnect={disconnect} /> : <PortSettingsForm onSubmit={handleSubmit} />}
+    <div className="min-w-[320px] bg-slate-950 border border-slate-800 text-slate-100 p-4 rounded-xl shadow-2xl">
+      <div className="flex items-center justify-between pb-3 border-b border-slate-800/80 mb-3">
+        <div className="flex items-center gap-2">
+          <div className={`w-2.5 h-2.5 rounded-full ${statusDotClass}`}></div>
+          <span className="font-mono text-sm font-bold tracking-wider text-slate-100">
+            BROWCALL
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={toggleDeveloperMode}
+            title={developerMode ? "Disable Developer Mode" : "Enable Developer Mode"}
+            className={`text-[10px] font-mono px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
+              developerMode
+                ? "bg-cyan-950/60 border-cyan-700/70 text-cyan-300"
+                : "bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-300"
+            }`}
+          >
+            &lt;/&gt;
+          </button>
+          <span className={`text-[10px] font-mono px-2 py-0.5 rounded border ${statusBadgeClass}`}>
+            {statusLabel}
+          </span>
+        </div>
+      </div>
+
+      {developerMode && (
+        <div className="grid grid-cols-2 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 mb-3">
+          <button
+            type="button"
+            onClick={() => setActiveTab("session")}
+            className={`py-1 rounded text-[10px] font-mono uppercase tracking-wider cursor-pointer ${
+              activeTab === "session"
+                ? "bg-slate-800 text-slate-100 font-semibold"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            Session
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("developer")}
+            className={`py-1 rounded text-[10px] font-mono uppercase tracking-wider cursor-pointer ${
+              activeTab === "developer"
+                ? "bg-cyan-500/20 text-cyan-300 font-semibold"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            Developer
+          </button>
+        </div>
+      )}
+
+      {developerMode && activeTab === "developer" ? (
+        <DeveloperTab
+          host={activeHost}
+          tabId={typeof tabId === "number" ? tabId : undefined}
+          session={session}
+          onDisableDevMode={toggleDeveloperMode}
+        />
+      ) : isUnsupportPage ? (
+        <UnsupportedPage />
+      ) : session ? (
+        <Disconnect session={session} onDisconnect={disconnect} />
+      ) : (
+        <PortSettingsForm onSubmit={handleSubmit} />
+      )}
     </div>
   );
 }
