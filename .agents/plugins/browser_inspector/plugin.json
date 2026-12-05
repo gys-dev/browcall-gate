@@ -1,0 +1,4 @@
+{
+  "name": "browcall",
+  "description": "Browcall browser tab HTML inspection and live CSS selector update tools via http://localhost:8766/mcp"
+}
