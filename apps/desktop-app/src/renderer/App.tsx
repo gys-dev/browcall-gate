@@ -165,10 +165,10 @@ export function App() {
   ];
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex">
+    <div className="h-screen overflow-hidden bg-slate-950 text-slate-100 flex">
       {/* Sidebar */}
-      <aside className="w-60 shrink-0 bg-slate-900/70 border-r border-slate-800/90 flex flex-col justify-between p-4 pt-8">
-        <div className="space-y-6">
+      <aside className="w-60 shrink-0 h-full overflow-hidden bg-slate-900/70 border-r border-slate-800/90 flex flex-col p-4 pt-8">
+        <div className="flex-1 min-h-0 overflow-y-auto space-y-6 pr-1">
           <div className="px-2">
             <div className="flex items-center gap-2">
               <span
@@ -216,7 +216,7 @@ export function App() {
           </nav>
         </div>
 
-        <div className="space-y-2 pt-4 border-t border-slate-800">
+        <div className="shrink-0 space-y-2 pt-4 mt-4 border-t border-slate-800">
           <button
             type="button"
             disabled={globalBusy}
@@ -239,8 +239,8 @@ export function App() {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 flex flex-col">
-        <header className="h-14 border-b border-slate-800/90 px-6 flex items-center justify-between bg-slate-950/80 backdrop-blur">
+      <main className="flex-1 min-w-0 h-full overflow-hidden flex flex-col">
+        <header className="h-14 shrink-0 border-b border-slate-800/90 px-6 flex items-center justify-between bg-slate-950/80 backdrop-blur">
           <div className="flex items-center gap-2.5">
             <Activity className="w-4 h-4 text-cyan-400" />
             <h1 className="text-sm font-semibold text-slate-100 capitalize">
@@ -267,7 +267,7 @@ export function App() {
           </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto p-6 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto p-6 space-y-4">
           {snapshot.cliInstallState.status === 'installing' && (
             <div className="bg-cyan-950/40 border border-cyan-700/50 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-cyan-200">
               <div className="flex items-start gap-3 min-w-0">
@@ -348,6 +348,14 @@ export function App() {
               onStart={(id) => void withBusy(id, () => window.browcall.startService(id))}
               onStop={(id) => void withBusy(id, () => window.browcall.stopService(id))}
               onRestart={(id) => void withBusy(id, () => window.browcall.restartService(id))}
+              onGenerateNgrok={(regenerate) =>
+                void withBusy('mcp-gateway-ngrok', () =>
+                  window.browcall.generateGatewayNgrokUrl({ regenerate })
+                )
+              }
+              onStopNgrok={() =>
+                void withBusy('mcp-gateway-ngrok', () => window.browcall.stopGatewayNgrokTunnel())
+              }
               onSaveConfig={handleSaveConfig}
               onOpenLogs={openLogsFor}
               onNavigateTab={setActiveTab}

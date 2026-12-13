@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { CommuteEvent } from 'interfaces';
 import { getWebsocketServerInstance } from '../../services/websocket';
-import { setupSSEResponse, writeSSEData, endSSEResponse } from '../../utils/sse';
+import { setupSSEResponse, writeSSEData, endSSEResponse, startSSEKeepAlive } from '../../utils/sse';
 
 const sseRouter = Router();
 
@@ -104,10 +104,12 @@ async function handleSSERequest(req: Request, res: Response) {
   const wsServer = getWebsocketServerInstance();
   let responseFinished = false;
   let prevTextLen = 0;
+  const stopKeepAlive = startSSEKeepAlive(res);
 
   const handleClientDisconnect = () => {
     if (!responseFinished) {
       responseFinished = true;
+      stopKeepAlive();
       wsServer.cancelRequest(uuid);
     }
   };
@@ -143,6 +145,7 @@ async function handleSSERequest(req: Request, res: Response) {
         }
       } else if (type === 'stop' && sourceUuid === uuid) {
         responseFinished = true;
+        stopKeepAlive();
         res.off('close', handleClientDisconnect);
 
         if (deltaText) {
@@ -178,6 +181,7 @@ async function handleSSERequest(req: Request, res: Response) {
       console.error('[SSE Router] Error processing WS callback:', errorMessage);
       if (!responseFinished) {
         responseFinished = true;
+        stopKeepAlive();
         res.off('close', handleClientDisconnect);
         writeSSEData(
           res,

@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { CommuteEvent } from 'interfaces';
 import { getWebsocketServerInstance } from '../../services/websocket';
-import { setupSSEResponse, writeAnthropicEvent } from '../../utils/sse';
+import { setupSSEResponse, writeAnthropicEvent, startSSEKeepAlive } from '../../utils/sse';
 import { logClaudeMessage, logClaudeRequest } from '../../utils/claude-message-csv';
 
 const messagesRouter = Router();
@@ -181,6 +181,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
   const wsServer = getWebsocketServerInstance();
   let responseFinished = false;
   let prevTextLen = 0;
+  let stopKeepAlive: (() => void) | null = null;
 
   const writeRequestAnalysis = (status: string, responseLength: number) => {
     void logClaudeRequest({
@@ -208,6 +209,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
   const handleClientDisconnect = () => {
     if (!responseFinished) {
       responseFinished = true;
+      stopKeepAlive?.();
       wsServer.cancelRequest(uuid);
       writeRequestAnalysis('cancelled', prevTextLen);
     }
@@ -216,6 +218,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
 
   if (stream) {
     setupSSEResponse(res);
+    stopKeepAlive = startSSEKeepAlive(res);
 
     writeAnthropicEvent(res, 'message_start', {
       type: 'message_start',
@@ -258,6 +261,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
         }
       } else if (type === 'stop' && sourceUuid === uuid) {
         responseFinished = true;
+        stopKeepAlive?.();
         res.off('close', handleClientDisconnect);
         writeRequestAnalysis('completed', fullText.length);
 
@@ -299,6 +303,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
       console.error('[Messages API] Error processing WS callback:', errorMessage);
       if (!responseFinished) {
         responseFinished = true;
+        stopKeepAlive?.();
         res.off('close', handleClientDisconnect);
         writeRequestAnalysis('error', prevTextLen);
 

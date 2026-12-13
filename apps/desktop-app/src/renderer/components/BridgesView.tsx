@@ -120,8 +120,13 @@ export const BridgesView: React.FC<BridgesViewProps> = ({
     try {
       await onUpsertBridge(newBridge, { generateConfig: generateFromTemplate });
       setShowAddModal(false);
-    } catch (err: any) {
-      setFormError(err?.message || 'Failed to add bridge');
+    } catch (err: unknown) {
+      const rawMsg = err instanceof Error ? err.message : String(err || 'Failed to add bridge');
+      const cleanedMsg = rawMsg.replace(
+        /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,
+        ''
+      );
+      setFormError(cleanedMsg || 'Failed to add bridge');
     }
   };
 

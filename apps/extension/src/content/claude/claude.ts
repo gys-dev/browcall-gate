@@ -133,6 +133,9 @@ export class ClaudeContentApp extends ContentAppAbstract {
             return;
         }
 
+        const previousCount = this.queryAll('responseArticle').length;
+        const previousLastEl = this.getLastResponse();
+
         this.setInputValue(input, payload.text);
         await sleep(250);
 
@@ -146,15 +149,36 @@ export class ClaudeContentApp extends ContentAppAbstract {
         }
 
         await sleep(250);
-        this.observeClaudeResponse();
+        this.observeClaudeResponse(previousCount, previousLastEl);
     }
 
-    private observeClaudeResponse() {
+    private observeClaudeResponse(previousCount = 0, previousLastEl: Element | null = null) {
         let lastLen = 0;
         let stableChecks = 0;
+        let hasNewTurn = false;
+        let completionPending = false;
+        let completed = false;
 
         this.observer?.disconnect();
         super.observe(async () => {
+            if (completed || completionPending) return;
+
+            const stopButton = this.queryFirst('stopButton');
+            const isGenerating = Boolean(stopButton && !(stopButton as HTMLButtonElement).disabled);
+            const currentCount = this.queryAll('responseArticle').length;
+            const currentLastEl = this.getLastResponse();
+
+            if (isGenerating || currentCount > previousCount || (currentLastEl && currentLastEl !== previousLastEl)) {
+                hasNewTurn = true;
+            }
+            if (isGenerating) {
+                this.extendTaskTimeout(120_000);
+            }
+
+            if (!hasNewTurn) {
+                return;
+            }
+
             // Claude may expose an assistant response while it is still executing
             // tools. Ignore that intermediate content and wait for completion.
             if (!this.isResponseComplete()) {
@@ -167,6 +191,7 @@ export class ClaudeContentApp extends ContentAppAbstract {
             if (!data.text) return;
 
             if (data.text.length > lastLen) {
+                this.extendTaskTimeout(120_000);
                 lastLen = data.text.length;
                 stableChecks = 0;
                 this.send({
@@ -182,9 +207,19 @@ export class ClaudeContentApp extends ContentAppAbstract {
             }
 
             if (this.isResponseComplete() && stableChecks >= 4) {
+                completionPending = true;
                 await sleep(600);
+                if (!this.isResponseComplete()) {
+                    completionPending = false;
+                    stableChecks = 0;
+                    return;
+                }
                 const finalData = await this.extractResponseText();
-                if (!finalData.text) return;
+                if (!finalData.text) {
+                    completionPending = false;
+                    return;
+                }
+                completed = true;
                 log("finalText: ", finalData.text);
                 this.lastText = finalData.text;
                 this.observer?.disconnect();

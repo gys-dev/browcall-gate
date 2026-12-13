@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { CommuteEvent } from 'interfaces';
 import { getWebsocketServerInstance } from '../../services/websocket';
-import { setupSSEResponse, writeSSEData, endSSEResponse } from '../../utils/sse';
+import { setupSSEResponse, writeSSEData, endSSEResponse, startSSEKeepAlive } from '../../utils/sse';
 import { validateChatCompletions } from '../../middlewares/validation';
 import { sseRouter } from './sse.v1';
 
@@ -71,10 +71,12 @@ chatRouter.post('/completions', validateChatCompletions, async (req: Request, re
   const wsServer = getWebsocketServerInstance();
   let responseFinished = false;
   let prevTextLen = 0;
+  const stopKeepAlive = stream ? startSSEKeepAlive(res) : null;
 
   const handleClientDisconnect = () => {
     if (!responseFinished) {
       responseFinished = true;
+      stopKeepAlive?.();
       wsServer.cancelRequest(uuid);
     }
   };
@@ -86,7 +88,9 @@ chatRouter.post('/completions', validateChatCompletions, async (req: Request, re
     try {
       const fullText = (response || '').trim();
       const deltaText = fullText.slice(prevTextLen);
-      prevTextLen = fullText.length;
+      if (deltaText) {
+        prevTextLen = fullText.length;
+      }
 
       let renderedContent: unknown;
       if (outputFormat === 'json') {
@@ -101,6 +105,7 @@ chatRouter.post('/completions', validateChatCompletions, async (req: Request, re
 
       if (type === 'stop' && sourceUuid === uuid) {
         responseFinished = true;
+        stopKeepAlive?.();
         res.off('close', handleClientDisconnect);
 
         if (stream) {
@@ -185,6 +190,7 @@ chatRouter.post('/completions', validateChatCompletions, async (req: Request, re
       console.error('[Chat API] Error in WS callback:', errorMessage);
       if (!responseFinished) {
         responseFinished = true;
+        stopKeepAlive?.();
         res.off('close', handleClientDisconnect);
         if (stream) {
           endSSEResponse(res, '');

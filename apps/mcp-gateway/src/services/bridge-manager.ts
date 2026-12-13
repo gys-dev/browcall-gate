@@ -29,13 +29,17 @@ export class BridgeManager {
     tools: McpTool[] = [],
     resources: McpResource[] = [],
     prompts: McpPrompt[] = [],
-    workspaceId?: string
+    workspaceId?: string,
+    projectDir?: string,
+    projectContext?: string
   ): LocalBridgeConnection {
     const connectionId = `${bridgeId}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
     const connection: LocalBridgeConnection = {
       connectionId,
       bridgeId,
       workspaceId,
+      projectDir,
+      projectContext,
       ws,
       connectedAt: new Date(),
       clientName: clientName || 'Local MCP Bridge',

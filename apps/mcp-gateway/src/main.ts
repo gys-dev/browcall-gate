@@ -52,7 +52,9 @@ export function startGateway(httpPortArg?: number, wsPortArg?: number) {
             msg.payload?.tools || [],
             msg.payload?.resources || [],
             msg.payload?.prompts || [],
-            msg.payload?.workspaceId
+            msg.payload?.workspaceId,
+            msg.payload?.projectDir,
+            msg.payload?.projectContext
           );
           registeredConnectionId = conn.connectionId;
 

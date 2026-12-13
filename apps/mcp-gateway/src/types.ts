@@ -65,6 +65,8 @@ export interface LocalBridgeConnection {
   connectionId: string;
   bridgeId: string;
   workspaceId?: string;
+  projectDir?: string;
+  projectContext?: string;
   ws: WebSocket;
   connectedAt: Date;
   clientName?: string;

@@ -6,6 +6,7 @@ import { useSession } from "./hooks/useSession";
 import { useEventWindow } from "./hooks/useEventWindow";
 import { UnsupportedPage } from "./components/UnsupportedPage";
 import { DeveloperTab } from "./components/DeveloperTab";
+import { SummaryHistoryPanel } from "./components/SummaryHistoryPanel";
 import { Host } from "../common/interface";
 import { getApp } from "../common/utils";
 import {
@@ -14,7 +15,7 @@ import {
   subscribeDeveloperMode,
 } from "../common/developer-mode";
 
-type PopupTab = "session" | "developer";
+type PopupTab = "session" | "history" | "developer";
 
 export function App() {
   const [session] = useSession();
@@ -49,7 +50,7 @@ export function App() {
     return subscribeDeveloperMode((enabled) => {
       setDevModeState(enabled);
       if (!enabled) {
-        setActiveTab("session");
+        setActiveTab((prev) => (prev === "developer" ? "session" : prev));
       }
     });
   }, []);
@@ -98,7 +99,7 @@ export function App() {
     : "STANDBY";
 
   return (
-    <div className="min-w-[320px] bg-slate-950 border border-slate-800 text-slate-100 p-4 rounded-xl shadow-2xl">
+    <div className="w-[380px] min-w-[380px] max-w-[380px] overflow-x-hidden bg-slate-950 border border-slate-800 text-slate-100 p-4 rounded-xl shadow-2xl">
       <div className="flex items-center justify-between pb-3 border-b border-slate-800/80 mb-3">
         <div className="flex items-center gap-2">
           <div className={`w-2.5 h-2.5 rounded-full ${statusDotClass}`}></div>
@@ -125,19 +126,30 @@ export function App() {
         </div>
       </div>
 
-      {developerMode && (
-        <div className="grid grid-cols-2 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 mb-3">
-          <button
-            type="button"
-            onClick={() => setActiveTab("session")}
-            className={`py-1 rounded text-[10px] font-mono uppercase tracking-wider cursor-pointer ${
-              activeTab === "session"
-                ? "bg-slate-800 text-slate-100 font-semibold"
-                : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            Session
-          </button>
+      <div className={`grid ${developerMode ? "grid-cols-3" : "grid-cols-2"} gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 mb-3`}>
+        <button
+          type="button"
+          onClick={() => setActiveTab("session")}
+          className={`py-1 rounded text-[10px] font-mono uppercase tracking-wider cursor-pointer ${
+            activeTab === "session"
+              ? "bg-slate-800 text-slate-100 font-semibold"
+              : "text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Session
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("history")}
+          className={`py-1 rounded text-[10px] font-mono uppercase tracking-wider cursor-pointer ${
+            activeTab === "history"
+              ? "bg-emerald-500/20 text-emerald-300 font-semibold"
+              : "text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          History
+        </button>
+        {developerMode && (
           <button
             type="button"
             onClick={() => setActiveTab("developer")}
@@ -149,23 +161,27 @@ export function App() {
           >
             Developer
           </button>
-        </div>
-      )}
+        )}
+      </div>
 
-      {developerMode && activeTab === "developer" ? (
-        <DeveloperTab
-          host={activeHost}
-          tabId={typeof tabId === "number" ? tabId : undefined}
-          session={session}
-          onDisableDevMode={toggleDeveloperMode}
-        />
-      ) : isUnsupportPage ? (
-        <UnsupportedPage />
-      ) : session ? (
-        <Disconnect session={session} onDisconnect={disconnect} />
-      ) : (
-        <PortSettingsForm onSubmit={handleSubmit} />
-      )}
+      <div className="min-w-0 w-full">
+        {activeTab === "history" ? (
+          <SummaryHistoryPanel compact />
+        ) : developerMode && activeTab === "developer" ? (
+          <DeveloperTab
+            host={activeHost}
+            tabId={typeof tabId === "number" ? tabId : undefined}
+            session={session}
+            onDisableDevMode={toggleDeveloperMode}
+          />
+        ) : isUnsupportPage ? (
+          <UnsupportedPage />
+        ) : session ? (
+          <Disconnect session={session} host={activeHost} onDisconnect={disconnect} />
+        ) : (
+          <PortSettingsForm onSubmit={handleSubmit} />
+        )}
+      </div>
     </div>
   );
 }

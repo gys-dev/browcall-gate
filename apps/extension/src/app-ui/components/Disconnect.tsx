@@ -1,15 +1,91 @@
-import React from "react";
-import { SessionPayload } from "../../common/interface";
+import React, { useEffect, useState } from "react";
+import { ConnectWindowEnum } from "interfaces";
+import { Host, SessionPayload } from "../../common/interface";
 
 interface DisconnectProps {
     onDisconnect: () => void;
     session: SessionPayload;
+    host?: Host;
+}
+
+interface ContextStatusInfo {
+    supported?: boolean;
+    enabled?: boolean;
+    switchMode?: string;
+    summaryIntervalTurns?: number;
+    turnsSinceLastSummary?: number;
+    historyCount?: number;
+    rotationCount?: number;
 }
 
 export const Disconnect: React.FC<DisconnectProps> = ({
     onDisconnect,
     session,
+    host,
 }) => {
+    const [contextStatus, setContextStatus] = useState<ContextStatusInfo | null>(null);
+    const [busyAction, setBusyAction] = useState<"summary" | "rotate" | null>(null);
+    const [actionMsg, setActionMsg] = useState<string | null>(null);
+
+    const refreshStatus = async () => {
+        try {
+            const res = await chrome.runtime.sendMessage({
+                source: ConnectWindowEnum.ContextStatus,
+                payload: { tabId: session.tabId },
+            });
+            if (res?.ok) setContextStatus(res);
+        } catch {
+            // ignore
+        }
+    };
+
+    useEffect(() => {
+        if (host !== Host.ChatGPT) return;
+        void refreshStatus();
+    }, [host, session.tabId]);
+
+    const handleManualSummary = async () => {
+        setBusyAction("summary");
+        setActionMsg(null);
+        try {
+            const res = await chrome.runtime.sendMessage({
+                source: ConnectWindowEnum.TriggerManualSummary,
+                payload: { tabId: session.tabId },
+            });
+            if (res?.ok) {
+                setActionMsg("Saved summary to History.");
+                await refreshStatus();
+            } else {
+                setActionMsg(res?.error || "Failed to summarize");
+            }
+        } catch (err) {
+            setActionMsg(err instanceof Error ? err.message : "Summary request failed");
+        } finally {
+            setBusyAction(null);
+        }
+    };
+
+    const handleManualRotate = async () => {
+        setBusyAction("rotate");
+        setActionMsg(null);
+        try {
+            const res = await chrome.runtime.sendMessage({
+                source: ConnectWindowEnum.TriggerContextRotate,
+                payload: { tabId: session.tabId },
+            });
+            if (res?.ok) {
+                setActionMsg("Switched & reapplied history.");
+                await refreshStatus();
+            } else {
+                setActionMsg(res?.error || "Failed to switch tab");
+            }
+        } catch (err) {
+            setActionMsg(err instanceof Error ? err.message : "Switch request failed");
+        } finally {
+            setBusyAction(null);
+        }
+    };
+
     return (
         <div className="bg-slate-900/90 rounded-lg border border-slate-800 p-3 my-2 shadow-inner">
             <div className="flex items-center justify-between mb-3">
@@ -49,6 +125,42 @@ export const Disconnect: React.FC<DisconnectProps> = ({
                     </span>
                 </div>
             </div>
+
+            {host === Host.ChatGPT && (
+                <div className="mt-2.5 bg-slate-950/80 border border-slate-800/80 rounded p-2 flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-[10px] font-mono">
+                        <span className="text-slate-400">
+                            Loop: {contextStatus?.turnsSinceLastSummary ?? 0}/{contextStatus?.summaryIntervalTurns ?? 5} turns
+                        </span>
+                        <span className="text-slate-300">
+                            {contextStatus?.historyCount ?? 0} saved · {contextStatus?.rotationCount ?? 0}x sw
+                        </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={handleManualSummary}
+                            className="py-1 px-2 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-mono text-[10px] font-semibold uppercase tracking-wider cursor-pointer disabled:opacity-50"
+                        >
+                            {busyAction === "summary" ? "Saving..." : "Summarize"}
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={handleManualRotate}
+                            className="py-1 px-2 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 font-mono text-[10px] font-semibold uppercase tracking-wider cursor-pointer disabled:opacity-50"
+                        >
+                            {busyAction === "rotate" ? "Switching..." : "Switch Tab"}
+                        </button>
+                    </div>
+                    {actionMsg && (
+                        <div className="text-[10px] font-mono text-slate-300">
+                            {actionMsg}
+                        </div>
+                    )}
+                </div>
+            )}
 
             <button
                 type="button"

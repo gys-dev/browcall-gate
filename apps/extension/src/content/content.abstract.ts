@@ -6,6 +6,7 @@ import { getTabSession } from '../common/window-session';
 import { WSSingleton } from '../common/ws-singleton';
 import { Host, StartPayload } from '../common/interface';
 import { ensureStatusOverlay, setOccupied } from '../common/dom';
+import { PromptStreamWorkerClient } from '../common/workers/prompt-stream-worker';
 import {
 	captureDomInspection,
 	DEFAULT_SELECTORS,
@@ -43,6 +44,17 @@ export abstract class ContentAppAbstract {
 	private taskQueue: StartPayload[] = [];
 	private isProcessingQueue = false;
 	private currentTaskResolver: (() => void) | null = null;
+	private currentTaskTimeoutReset?: (extraMs?: number) => void;
+	protected promptStreamWorker = new PromptStreamWorkerClient();
+	private incomingStreams = new Map<
+		string,
+		{
+			meta: Omit<StartPayload, 'text'>;
+			rawChunks: string[];
+			totalChunks?: number;
+		}
+	>();
+	private cancelledStreamUuids = new Set<string>();
 
 	/**
 	 * Return resolved selectors as a flat key -> CSS string map.
@@ -163,7 +175,8 @@ export abstract class ContentAppAbstract {
 		this.dom = ensureStatusOverlay();
 
 		this.retrieveInternalTabSession();
-		if (!this.wsConnected) {
+		const currentSocket = WSSingleton.getSocket();
+		if (!this.wsConnected || this.socket !== currentSocket) {
 			this.connect();
 			this.wsConnected = true;
 		}
@@ -179,18 +192,57 @@ export abstract class ContentAppAbstract {
 	}
 
 	protected connect() {
-		this.socket = WSSingleton.getSocket();
-		WSSingleton.onOpen(() => log('WS connected'));
-		WSSingleton.onError((err) => log('WS error', err));
-		WSSingleton.onClose(() => {
+		const socket = WSSingleton.getSocket();
+		this.socket = socket;
+		socket.addEventListener('open', () => log('WS connected'));
+		socket.addEventListener('error', (err) => log('WS error', err));
+		socket.addEventListener('close', () => {
 			log('WS closed – reconnecting');
+			if (this.socket === socket) {
+				this.wsConnected = false;
+			}
+			this.abortActiveTasks();
 		});
-		WSSingleton.onMessage((e) => {
+		socket.addEventListener('message', (e) => {
 			if (typeof e.data !== 'string') return;
 			try {
 				const wsPayload = JSON.parse(e.data) as WSPayload<any>;
 				if (wsPayload.type === CommuteEvent.Chat && wsPayload.data) {
 					this.enqueueTask(wsPayload.data);
+				} else if (wsPayload.type === CommuteEvent.ChatStreamStart && wsPayload.data?.uuid) {
+					const uuid = String(wsPayload.data.uuid);
+					this.cancelledStreamUuids.delete(uuid);
+					this.incomingStreams.set(uuid, {
+						meta: {
+							uuid,
+							outputFormat: wsPayload.data.outputFormat,
+							mode: wsPayload.data.mode,
+						},
+						rawChunks: [],
+						totalChunks:
+							typeof wsPayload.data.totalChunks === 'number'
+								? wsPayload.data.totalChunks
+								: undefined,
+					});
+				} else if (wsPayload.type === CommuteEvent.ChatStreamChunk && wsPayload.data?.uuid) {
+					const uuid = String(wsPayload.data.uuid);
+					const stream = this.incomingStreams.get(uuid);
+					if (stream && typeof wsPayload.data.chunk === 'string') {
+						if (typeof wsPayload.data.index === 'number') {
+							stream.rawChunks[wsPayload.data.index] = wsPayload.data.chunk;
+						} else {
+							stream.rawChunks.push(wsPayload.data.chunk);
+						}
+					}
+				} else if (wsPayload.type === CommuteEvent.ChatStreamEnd && wsPayload.data?.uuid) {
+					const uuid = String(wsPayload.data.uuid);
+					const stream = this.incomingStreams.get(uuid);
+					if (stream) {
+						this.incomingStreams.delete(uuid);
+						void this.finalizeIncomingStream(stream.meta, stream.rawChunks);
+					}
+				} else if (wsPayload.type === CommuteEvent.CancelChat && wsPayload.data?.uuid) {
+					this.cancelTaskByUuid(String(wsPayload.data.uuid));
 				} else if (wsPayload.type === CommuteEvent.DomInspect) {
 					void this.handleDomInspectRequest(wsPayload.data);
 				} else if (wsPayload.type === CommuteEvent.SelectorUpdate) {
@@ -206,6 +258,94 @@ export abstract class ContentAppAbstract {
 		if (this.socket && this.socket.readyState === WebSocket.OPEN) {
 			this.socket.send(JSON.stringify({ type, data: payload }));
 		}
+	}
+
+	protected sendWsRpc<T = Record<string, unknown>>(
+		requestType: CommuteEvent,
+		responseType: CommuteEvent,
+		payload: Record<string, unknown> = {},
+		timeoutMs = 15_000
+	): Promise<T> {
+		return new Promise<T>((resolve, reject) => {
+			if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+				reject(new Error('WebSocket is not connected'));
+				return;
+			}
+
+			const requestId =
+				typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+					? crypto.randomUUID()
+					: `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+			const cleanup = () => {
+				clearTimeout(timer);
+				this.socket.removeEventListener('message', onMessage);
+				this.socket.removeEventListener('close', onClose);
+			};
+
+			const onClose = () => {
+				cleanup();
+				reject(new Error('WebSocket closed before RPC response'));
+			};
+
+			const onMessage = (ev: MessageEvent) => {
+				if (typeof ev.data !== 'string') return;
+				try {
+					const msg = JSON.parse(ev.data) as WSPayload<any>;
+					if (msg.type === responseType && msg.data?.requestId === requestId) {
+						cleanup();
+						if (msg.data?.ok === false) {
+							reject(new Error(msg.data?.error || 'WS RPC failed'));
+						} else {
+							resolve(msg.data as T);
+						}
+					}
+				} catch {
+					// ignore unrelated frames
+				}
+			};
+
+			const timer = setTimeout(() => {
+				cleanup();
+				reject(new Error(`Timed out waiting for ${responseType}`));
+			}, timeoutMs);
+
+			this.socket.addEventListener('message', onMessage);
+			this.socket.addEventListener('close', onClose);
+			this.socket.send(
+				JSON.stringify({
+					type: requestType,
+					data: {
+						...payload,
+						requestId,
+					},
+				})
+			);
+		});
+	}
+
+	protected isTaskBusy(): boolean {
+		return this.isProcessingQueue;
+	}
+
+	protected extendTaskTimeout(extraMs = 120_000): void {
+		this.currentTaskTimeoutReset?.(extraMs);
+	}
+
+	protected async onAfterTaskComplete(_completedTask: StartPayload): Promise<void> {
+		// Override in provider subclasses (e.g., OpenAIContentApp) for post-turn rotation.
+	}
+
+	async getContextStatus(): Promise<Record<string, unknown>> {
+		return { supported: false, host: this.host };
+	}
+
+	async triggerManualContextRotate(): Promise<{ ok: boolean; error?: string }> {
+		return { ok: false, error: `Context auto-switch is not implemented for ${this.host}` };
+	}
+
+	async triggerManualSummary(): Promise<{ ok: boolean; error?: string }> {
+		return { ok: false, error: `In-chat summary is not implemented for ${this.host}` };
 	}
 
 	private async handleDomInspectRequest(payload: (DomInspectionOptions & { requestId?: string }) | undefined) {
@@ -282,10 +422,77 @@ export abstract class ContentAppAbstract {
 		}
 	}
 
+	private async finalizeIncomingStream(
+		meta: Omit<StartPayload, 'text'>,
+		rawChunks: string[]
+	): Promise<void> {
+		try {
+			const prepared = await this.promptStreamWorker.assembleStream(rawChunks);
+			if (this.cancelledStreamUuids.delete(meta.uuid)) {
+				return;
+			}
+			this.enqueueTask({
+				...meta,
+				text: prepared.text,
+				streamChunks: prepared.chunks,
+				streamSignature: prepared.signature,
+			});
+		} catch (err) {
+			log('Failed to assemble streamed prompt:', err);
+		}
+	}
+
+	public cancelTaskByUuid(uuid: string): void {
+		if (!uuid) return;
+		this.cancelledStreamUuids.add(uuid);
+		this.incomingStreams.delete(uuid);
+		this.taskQueue = this.taskQueue.filter((task, index) => index === 0 || task.uuid !== uuid);
+		if (this.messageUuid === uuid) {
+			log("Cancelling active task:", uuid);
+			this.observer?.disconnect();
+			this.stopped = true;
+			this.lastText = '';
+			this.messageUuid = '';
+			this.finishTask();
+		}
+	}
+
+	protected isSessionConnected(): boolean {
+		const openState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1;
+		return Boolean(
+			this.windowSession &&
+			this.socket &&
+			this.socket.readyState === openState
+		);
+	}
+
+	protected onDisconnected(): void {
+		// Override in provider subclasses to stop background watchers on disconnect.
+	}
+
+	public abortActiveTasks(): void {
+		this.taskQueue = [];
+		this.incomingStreams.clear();
+		this.cancelledStreamUuids.clear();
+		this.observer?.disconnect();
+		this.stopped = true;
+		this.lastText = '';
+		this.messageUuid = '';
+		this.wsConnected = false;
+		this.windowSession = null;
+		this.promptStreamWorker.destroy();
+		this.onDisconnected();
+		setOccupied(false);
+		this.finishTask();
+	}
+
 	protected enqueueTask(payload: StartPayload) {
 		log("Enqueuing task:", payload.uuid);
+		if (this.taskQueue.some((t) => t.uuid === payload.uuid)) {
+			return;
+		}
 		this.taskQueue.push(payload);
-		this.processQueue();
+		void this.processQueue();
 	}
 
 	private async processQueue() {
@@ -294,6 +501,7 @@ export abstract class ContentAppAbstract {
 
 		while (this.taskQueue.length > 0) {
 			const currentTask = this.taskQueue[0];
+			this.observer?.disconnect();
 			this.setUUID(currentTask.uuid);
 			this.lastText = '';
 			this.stopped = false;
@@ -302,22 +510,36 @@ export abstract class ContentAppAbstract {
 
 			// Wait until tab session is retrieved and tab is allowed to start
 			let allowed = await this.allowToStart();
-			while (!allowed) {
+			while (!allowed && this.taskQueue.length > 0 && this.taskQueue[0]?.uuid === currentTask.uuid) {
 				await sleep(500);
 				allowed = await this.allowToStart();
+			}
+
+			if (this.taskQueue.length === 0 || this.taskQueue[0]?.uuid !== currentTask.uuid) {
+				continue;
 			}
 
 			await this.occupyTab();
 
 			await new Promise<void>((resolve) => {
-				const timeoutId = setTimeout(() => {
-					log("Task safety timeout reached for:", currentTask.uuid);
-					this.send({ type: 'stop' });
-					this.finishTask();
-				}, 120000);
+				let timeoutId: ReturnType<typeof setTimeout>;
+				const armTimeout = (durationMs: number) => {
+					clearTimeout(timeoutId);
+					timeoutId = setTimeout(() => {
+						log("Task safety timeout reached for:", currentTask.uuid);
+						this.send({ type: 'stop' });
+						this.finishTask();
+					}, durationMs);
+				};
+
+				armTimeout(120000);
+				this.currentTaskTimeoutReset = (extraMs = 120000) => {
+					armTimeout(extraMs);
+				};
 
 				this.currentTaskResolver = () => {
 					clearTimeout(timeoutId);
+					this.currentTaskTimeoutReset = undefined;
 					resolve();
 				};
 
@@ -328,8 +550,21 @@ export abstract class ContentAppAbstract {
 				});
 			});
 
+			this.observer?.disconnect();
+			const wasAborted = this.taskQueue.length === 0 || this.taskQueue[0]?.uuid !== currentTask.uuid;
+			this.messageUuid = '';
+			if (!wasAborted) {
+				try {
+					await this.onAfterTaskComplete(currentTask);
+				} catch (err) {
+					log("Post-task hook error:", err);
+				}
+			}
+
 			await this.releaseTab();
-			this.taskQueue.shift();
+			if (this.taskQueue[0]?.uuid === currentTask.uuid) {
+				this.taskQueue.shift();
+			}
 		}
 
 		this.isProcessingQueue = false;
@@ -360,11 +595,16 @@ export abstract class ContentAppAbstract {
 		}
 	}
 
+	protected onTabSessionReady(_session: TabSession): void {
+		// Override in subclasses needing initialization once TabSession is known.
+	}
+
 	retrieveInternalTabSession() {
 		getTabSession().then((session) => {
 			if (session) {
 				this.windowSession = session;
 				log("Retrieved tab session:", this.windowSession);
+				this.onTabSessionReady(session);
 			} else {
 				log("No tab session found.");
 			}
@@ -393,8 +633,8 @@ export abstract class ContentAppAbstract {
 		return allowToStart;
 	}
 
-	protected async occupyTab() {
-		setOccupied(true);
+	protected async occupyTab(label = 'TASK RUNNING') {
+		setOccupied(true, label);
 		if (!this.windowSession) {
 			return false;
 		}

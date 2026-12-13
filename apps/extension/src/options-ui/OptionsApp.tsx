@@ -26,6 +26,16 @@ import {
     SelectorValue,
     validateSelectorValue,
 } from "../common/selectors";
+import {
+    ContextRotationConfig,
+    ContextSwitchMode,
+    DEFAULT_CONTEXT_ROTATION_CONFIG,
+    getContextRotationConfig,
+    resetContextRotationConfig,
+    saveContextRotationConfig,
+    subscribeContextRotationConfig,
+} from "../common/context-rotation";
+import { SummaryHistoryPanel } from "../app-ui/components/SummaryHistoryPanel";
 
 const ALL_HOSTS: Host[] = [
     Host.ChatGPT,
@@ -62,10 +72,18 @@ export const OptionsApp: React.FC = () => {
     const [importOpen, setImportOpen] = useState(false);
     const [importText, setImportText] = useState("");
     const [developerMode, setDevModeState] = useState(false);
+    const [rotationConfig, setRotationConfig] = useState<ContextRotationConfig>({
+        ...DEFAULT_CONTEXT_ROTATION_CONFIG,
+    });
 
     useEffect(() => {
         void getDeveloperMode().then((enabled) => setDevModeState(enabled));
         return subscribeDeveloperMode((enabled) => setDevModeState(enabled));
+    }, []);
+
+    useEffect(() => {
+        void getContextRotationConfig().then((cfg) => setRotationConfig(cfg));
+        return subscribeContextRotationConfig((cfg) => setRotationConfig(cfg));
     }, []);
 
     const loadHostDrafts = useCallback(async (host: Host, knownOverrides?: SelectorOverridesByHost) => {
@@ -602,6 +620,173 @@ export const OptionsApp: React.FC = () => {
                         })}
                     </div>
                 </section>
+
+                {selectedHost === Host.ChatGPT && (
+                    <section className="mt-6 bg-slate-900/60 border border-slate-800 rounded-xl p-4 flex flex-col gap-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                                <h2 className="text-sm font-semibold text-slate-100">
+                                    ChatGPT Auto-Summary &amp; Tab Switch
+                                </h2>
+                                <p className="text-xs text-slate-400">
+                                    Auto-summarizes in-thread every N conversations and switches tabs only on limit popup/message or 2nd unreachable attempt.
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={async () => {
+                                    const reset = await resetContextRotationConfig();
+                                    setRotationConfig(reset);
+                                    setNotice({ type: "ok", text: "Reset ChatGPT auto-summary & switch defaults." });
+                                }}
+                                className="px-2.5 py-1 rounded bg-slate-950 hover:bg-slate-800 border border-slate-800 font-mono text-[10px] text-slate-300 cursor-pointer"
+                            >
+                                Reset Defaults
+                            </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                            <label className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 cursor-pointer">
+                                <span className="text-slate-200">Enable Auto-Summary &amp; Switch</span>
+                                <input
+                                    type="checkbox"
+                                    checked={rotationConfig.enabled}
+                                    onChange={async (e) => {
+                                        const next = await saveContextRotationConfig({ enabled: e.target.checked });
+                                        setRotationConfig(next);
+                                    }}
+                                />
+                            </label>
+
+                            <label className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 cursor-pointer">
+                                <span className="text-slate-200">Force Switch on &ldquo;Context window full&rdquo; Popup</span>
+                                <input
+                                    type="checkbox"
+                                    checked={rotationConfig.forceSwitchOnPopup}
+                                    onChange={async (e) => {
+                                        const next = await saveContextRotationConfig({ forceSwitchOnPopup: e.target.checked });
+                                        setRotationConfig(next);
+                                    }}
+                                />
+                            </label>
+
+                            <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                                <span className="text-[10px] font-mono uppercase text-slate-400">Switch Mode</span>
+                                <select
+                                    value={rotationConfig.switchMode}
+                                    onChange={async (e) => {
+                                        const next = await saveContextRotationConfig({
+                                            switchMode: e.target.value as ContextSwitchMode,
+                                        });
+                                        setRotationConfig(next);
+                                    }}
+                                    className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                                >
+                                    <option value="in_tab_new_chat">Click New Chat in Current Tab</option>
+                                    <option value="new_chrome_tab">Open New Blank Chrome Tab (Auto-Pin)</option>
+                                </select>
+                            </label>
+
+                            <label className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 cursor-pointer">
+                                <span className="text-slate-200">Close Old Tab (New Chrome Tab Mode)</span>
+                                <input
+                                    type="checkbox"
+                                    disabled={rotationConfig.switchMode !== "new_chrome_tab"}
+                                    checked={rotationConfig.closeOldTabOnSwitch}
+                                    onChange={async (e) => {
+                                        const next = await saveContextRotationConfig({
+                                            closeOldTabOnSwitch: e.target.checked,
+                                        });
+                                        setRotationConfig(next);
+                                    }}
+                                />
+                            </label>
+
+                            <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                                <span className="text-[10px] font-mono uppercase text-slate-400">Auto-Summarize Every N Turns</span>
+                                <input
+                                    type="number"
+                                    min={1}
+                                    max={100}
+                                    value={rotationConfig.summaryIntervalTurns}
+                                    onChange={async (e) => {
+                                        const next = await saveContextRotationConfig({
+                                            summaryIntervalTurns: Number(e.target.value),
+                                        });
+                                        setRotationConfig(next);
+                                    }}
+                                    className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                                />
+                            </label>
+
+                            <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                                <span className="text-[10px] font-mono uppercase text-slate-400">Reach Timeout per Attempt (ms)</span>
+                                <input
+                                    type="number"
+                                    min={3000}
+                                    max={90000}
+                                    value={rotationConfig.reachTimeoutMs}
+                                    onChange={async (e) => {
+                                        const next = await saveContextRotationConfig({
+                                            reachTimeoutMs: Number(e.target.value),
+                                        });
+                                        setRotationConfig(next);
+                                    }}
+                                    className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                                />
+                            </label>
+
+                            <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 md:col-span-2">
+                                <span className="text-[10px] font-mono uppercase text-slate-400">Summary Target Chars</span>
+                                <input
+                                    type="number"
+                                    min={500}
+                                    max={12000}
+                                    value={rotationConfig.summaryTargetChars}
+                                    onChange={async (e) => {
+                                        const next = await saveContextRotationConfig({
+                                            summaryTargetChars: Number(e.target.value),
+                                        });
+                                        setRotationConfig(next);
+                                    }}
+                                    className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                                />
+                            </label>
+
+                            <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 md:col-span-2">
+                                <span className="text-[10px] font-mono uppercase text-slate-400">
+                                    Custom Initial Project Context Prompt (Optional)
+                                </span>
+                                <span className="text-[11px] text-slate-400">
+                                    Appended alongside active MCP bridge project metadata on the first API turn when chat history is blank (skipped when moving to a new chat with preserved summary history).
+                                </span>
+                                <textarea
+                                    rows={3}
+                                    value={rotationConfig.customInitialPrompt}
+                                    onChange={(e) => {
+                                        const value = e.target.value;
+                                        setRotationConfig((prev) => ({
+                                            ...prev,
+                                            customInitialPrompt: value,
+                                        }));
+                                    }}
+                                    onBlur={async (e) => {
+                                        const next = await saveContextRotationConfig({
+                                            customInitialPrompt: e.target.value,
+                                        });
+                                        setRotationConfig(next);
+                                    }}
+                                    placeholder="e.g. Always follow repo coding standards, run unit tests after edits..."
+                                    className="bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-slate-100 font-mono text-xs focus:outline-none focus:border-cyan-500"
+                                />
+                            </label>
+                        </div>
+
+                        <div className="pt-2 border-t border-slate-800">
+                            <SummaryHistoryPanel />
+                        </div>
+                    </section>
+                )}
             </main>
         </div>
     );

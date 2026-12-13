@@ -131,7 +131,8 @@ X-GNOME-Autostart-enabled=true
 export function buildServiceCliArgs(
   kind: ServiceKind,
   config: DesktopConfig,
-  bridge?: BridgeProfile
+  bridge?: BridgeProfile,
+  options?: { includeNgrok?: boolean }
 ): string[] {
   if (kind === 'gpt-auto-api') {
     const args = [
@@ -160,7 +161,7 @@ export function buildServiceCliArgs(
       '--port-ws',
       String(config.gateway.wsPort),
     ];
-    if (config.gateway.ngrokEnabled) {
+    if (options?.includeNgrok !== false && config.gateway.ngrokEnabled) {
       args.push('--ngrok');
       if (config.gateway.ngrokAuthtoken) {
         args.push('--ngrok-authtoken', config.gateway.ngrokAuthtoken);

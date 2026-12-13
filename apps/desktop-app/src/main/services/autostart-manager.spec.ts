@@ -61,4 +61,21 @@ describe('desktop-app autostart & config helpers', () => {
     expect(args).toContain('project_a');
     expect(sanitizeWorkspaceId('/tmp/My Project!')).toBe('my_project');
   });
+
+  it('omits --ngrok when includeNgrok is false for mcp-gateway reloads', () => {
+    const config = getDefaultConfig();
+    config.gateway.ngrokEnabled = true;
+    config.gateway.ngrokAuthtoken = 'tok_123';
+
+    const withNgrok = buildServiceCliArgs('mcp-gateway', config);
+    expect(withNgrok).toContain('--ngrok');
+    expect(withNgrok).toContain('--ngrok-authtoken');
+
+    const withoutNgrok = buildServiceCliArgs('mcp-gateway', config, undefined, {
+      includeNgrok: false,
+    });
+    expect(withoutNgrok).toContain('--no-ngrok');
+    expect(withoutNgrok).not.toContain('--ngrok');
+    expect(withoutNgrok).not.toContain('--ngrok-authtoken');
+  });
 });

@@ -24,6 +24,9 @@ export interface GptApiConnectionSummary {
   contextInitialized: boolean;
   inFlightCount: number;
   queuedCount: number;
+  turnCount?: number;
+  rotationCount?: number;
+  lastRotatedAt?: string;
 }
 
 export interface GptApiHealthResponse {
@@ -175,6 +178,7 @@ export interface DesktopSnapshot {
   gatewayHealth: GatewayHealthResponse | null;
   gatewayBridges: GatewayBridgesResponse | null;
   ngrokUrl: string | null;
+  ngrokError?: string | null;
   autostart: AutoStartDiagnostics;
   cliInfo: CliResolutionInfo;
   cliInstallState: CliInstallState;

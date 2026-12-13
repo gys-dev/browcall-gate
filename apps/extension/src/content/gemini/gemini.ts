@@ -89,6 +89,9 @@ export class GeminiContentApp extends ContentAppAbstract {
             return;
         }
 
+        const previousCount = this.queryAll('response').length;
+        const previousLastEl = this.getLastResponse() || null;
+
         inputEl.textContent = text;
         inputEl.dispatchEvent(new Event('input', { bubbles: true }));
         await sleep(500); // slight delay to ensure input is registered
@@ -107,16 +110,34 @@ export class GeminiContentApp extends ContentAppAbstract {
         }
         log("Started observing Gemini response...");
         await sleep(200);
-        this.observe();
+        this.observeGeminiResponse(previousCount, previousLastEl);
     }
 
-    observe() {
+    private observeGeminiResponse(previousCount = 0, previousLastEl: Element | null = null) {
         let lastLen = 0;
+        let hasNewTurn = false;
+        let completionPending = false;
+        let completed = false;
         this.observer?.disconnect();
         super.observe(async (_, observerInstance) => {
+            if (completed || completionPending) return;
+
+            const composing = Boolean(this.queryFirst('composingState'));
+            const currentCount = this.queryAll('response').length;
+            const currentLastEl = this.getLastResponse() || null;
+
+            if (composing || currentCount > previousCount || (currentLastEl && currentLastEl !== previousLastEl)) {
+                hasNewTurn = true;
+            }
+            if (composing) {
+                this.extendTaskTimeout(120_000);
+            }
+            if (!hasNewTurn) return;
+
             const data = await this.extractResponseText();
 
             if (data.text.length > lastLen) {
+                this.extendTaskTimeout(120_000);
                 lastLen = data.text.length;
                 this.send({
                     type: 'answer',
@@ -128,18 +149,37 @@ export class GeminiContentApp extends ContentAppAbstract {
             }
 
             if (this.isResponseComplete()) {
+                completionPending = true;
                 await sleep(500); // ensure all data is captured
-                const data = await this.extractResponseText();
+                if (!this.isResponseComplete()) {
+                    completionPending = false;
+                    return;
+                }
+                const finalData = await this.extractResponseText();
+                if (finalData.text.length > data.text.length) {
+                    lastLen = finalData.text.length;
+                    this.extendTaskTimeout(120_000);
+                    this.send({
+                        type: 'answer',
+                        data: {
+                            text: finalData.text,
+                            complete: false,
+                        }
+                    });
+                    completionPending = false;
+                    return;
+                }
+                completed = true;
                 this.send({
                     type: 'answer',
                     data: {
-                        text: data.text,
+                        text: finalData.text,
                         complete: true,
                     }
                 });
 
                 this.send({ type: 'stop' });
-                this.lastText = data.text;
+                this.lastText = finalData.text;
                 observerInstance?.disconnect();
                 this.finishTask();
             }

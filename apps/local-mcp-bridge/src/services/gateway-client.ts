@@ -46,6 +46,8 @@ export class GatewayClient {
         payload: {
           workspaceId: this.config.workspaceId,
           clientName: this.config.clientName || 'Local MCP Bridge',
+          projectDir: this.config.projectDir,
+          projectContext: this.config.projectContext,
           tools: this.tools,
         },
       };

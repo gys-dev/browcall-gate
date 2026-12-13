@@ -54,3 +54,23 @@ export function endSSEResponse(res: Response, finalEvent = 'message') {
   res.write(`data: [DONE]\n\n`);
   res.end();
 }
+
+export function startSSEKeepAlive(res: Response, intervalMs = 15_000): () => void {
+  const timer = setInterval(() => {
+    if (res.writableEnded || res.destroyed) {
+      clearInterval(timer);
+      return;
+    }
+    try {
+      res.write(`: keepalive\n\n`);
+      const flushable = res as FlushableResponse;
+      if (typeof flushable.flush === 'function') {
+        flushable.flush();
+      }
+    } catch {
+      clearInterval(timer);
+    }
+  }, intervalMs);
+
+  return () => clearInterval(timer);
+}

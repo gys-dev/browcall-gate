@@ -15,6 +15,14 @@ export enum ConnectWindowEnum {
     StopSelectorPicker = 'STOP_SELECTOR_PICKER',
     TestSelectors = 'TEST_SELECTORS',
     HighlightSelector = 'HIGHLIGHT_SELECTOR',
+
+    ContextStatus = 'CONTEXT_STATUS',
+    TriggerContextRotate = 'TRIGGER_CONTEXT_ROTATE',
+    TriggerManualSummary = 'TRIGGER_MANUAL_SUMMARY',
+    SwitchToNewChatTab = 'SWITCH_TO_NEW_CHAT_TAB',
+    GetPendingCompactReload = 'GET_PENDING_COMPACT_RELOAD',
+    SetPendingCompactReload = 'SET_PENDING_COMPACT_RELOAD',
+    ClearPendingCompactReload = 'CLEAR_PENDING_COMPACT_RELOAD',
 }
 
 export interface TabSession {

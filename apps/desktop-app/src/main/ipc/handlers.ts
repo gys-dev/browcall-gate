@@ -67,13 +67,25 @@ export function registerIpcHandlers(deps: {
   });
 
   ipcMain.handle(
+    'browcall:generateGatewayNgrokUrl',
+    async (_event, options?: { regenerate?: boolean }) => {
+      return await supervisor.generateGatewayNgrokUrl(options);
+    }
+  );
+
+  ipcMain.handle('browcall:stopGatewayNgrokTunnel', async () => {
+    return await supervisor.stopGatewayNgrokTunnel();
+  });
+
+  ipcMain.handle(
     'browcall:upsertBridge',
     async (_event, bridge: BridgeProfile, options?: { generateConfig?: boolean }) => {
-      const saved = configStore.upsertBridge(bridge);
-      const savedBridge = saved.bridges.find((b) => b.id === bridge.id) || bridge;
+      const current = configStore.load();
+      const normalized = configStore.normalizeBridge(bridge, current.gateway.wsPort);
       if (options?.generateConfig) {
-        await supervisor.generateBridgeConfig(savedBridge);
+        await supervisor.generateBridgeConfig(normalized);
       }
+      const saved = configStore.upsertBridge(normalized);
       if (hasAnyAutoStartEnabled(saved)) {
         await supervisor.ensureCliAvailable(saved);
       }
@@ -90,7 +102,9 @@ export function registerIpcHandlers(deps: {
   });
 
   ipcMain.handle('browcall:generateBridgeConfig', async (_event, bridge: BridgeProfile) => {
-    const configPath = await supervisor.generateBridgeConfig(bridge);
+    const current = configStore.load();
+    const normalized = configStore.normalizeBridge(bridge, current.gateway.wsPort);
+    const configPath = await supervisor.generateBridgeConfig(normalized);
     const read = configStore.readBridgeMcpConfig(configPath);
     return { configPath, content: read.content };
   });

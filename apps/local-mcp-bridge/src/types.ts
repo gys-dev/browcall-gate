@@ -10,6 +10,8 @@ export interface BridgeConfig {
   bridgeId: string;
   workspaceId?: string;
   clientName?: string;
+  projectDir?: string;
+  projectContext?: string;
   mcpServers: Record<string, McpServerConfig>;
 }
 

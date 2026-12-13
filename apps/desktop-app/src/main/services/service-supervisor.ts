@@ -1,4 +1,7 @@
+import * as fs from 'fs';
 import * as http from 'http';
+import * as os from 'os';
+import * as path from 'path';
 import { ChildProcess, execSync, spawn } from 'child_process';
 import {
   BridgeProfile,
@@ -21,8 +24,9 @@ import {
   installInterfaceCliViaNpm,
   resolveInterfaceCli,
 } from './cli-locator';
-import { ConfigStore } from './config-store';
+import { ConfigStore, resolveUserPath } from './config-store';
 import { LogManager } from './log-manager';
+import { NgrokTunnelController, fetchNgrokTunnelInfo, tunnelMatchesPort } from './ngrok-manager';
 
 interface SpawnedProcessRecord {
   id: string;
@@ -116,12 +120,15 @@ export class ServiceSupervisor {
   };
   private activeCliInstallPromise: Promise<CliResolutionInfo> | null = null;
   private attemptedStartupCliInstall = false;
+  private ngrokController = new NgrokTunnelController();
+  private ngrokError: string | null = null;
+  private activeNgrokPromise: Promise<DesktopSnapshot> | null = null;
 
   constructor(
     private readonly configStore: ConfigStore,
     private readonly logManager: LogManager,
     private readonly autoStartManager: AutoStartManager
-  ) {}
+  ) { }
 
   public onSnapshot(listener: (snapshot: DesktopSnapshot) => void): () => void {
     this.snapshotListeners.add(listener);
@@ -268,15 +275,10 @@ export class ServiceSupervisor {
       fetchJson<GptApiHealthResponse>(`http://127.0.0.1:${config.api.httpPort}/health`),
       fetchJson<GatewayHealthResponse>(`http://127.0.0.1:${config.gateway.httpPort}/health`),
       fetchJson<GatewayBridgesResponse>(`http://127.0.0.1:${config.gateway.httpPort}/bridges`),
-      fetchJson<{ tunnels?: Array<{ proto: string; public_url: string }> }>(
-        'http://127.0.0.1:4040/api/tunnels'
-      ),
+      fetchNgrokTunnelInfo(1200),
     ]);
 
-    const ngrokUrl =
-      ngrokTunnel?.tunnels?.find((t) => t.proto === 'https')?.public_url ||
-      ngrokTunnel?.tunnels?.[0]?.public_url ||
-      null;
+    const ngrokUrl = ngrokTunnel?.publicUrl || null;
 
     const unitMap = new Map(autostart.units.map((u) => [u.id, u]));
 
@@ -406,6 +408,7 @@ export class ServiceSupervisor {
       gatewayHealth,
       gatewayBridges,
       ngrokUrl,
+      ngrokError: ngrokUrl ? null : this.ngrokError,
       autostart,
       cliInfo,
       cliInstallState: { ...this.cliInstallState },
@@ -455,13 +458,25 @@ export class ServiceSupervisor {
 
       const cliInfo = await this.ensureCliAvailable(config);
       const { kind, bridge } = this.resolveTarget(id, config);
-      const cliArgs = buildServiceCliArgs(kind, config, bridge);
+      let spawnCwd = os.homedir();
+      if (bridge) {
+        const resolvedProjectDir = resolveUserPath(bridge.projectDir);
+        if (!fs.existsSync(resolvedProjectDir) || !fs.statSync(resolvedProjectDir).isDirectory()) {
+          throw new Error(`Project directory does not exist: ${resolvedProjectDir}`);
+        }
+        spawnCwd = resolvedProjectDir;
+      }
+
+      const cliArgs = buildServiceCliArgs(kind, config, bridge, { includeNgrok: false });
       const { command, args, extraEnv } = buildCliCommandArgs(cliInfo, cliArgs);
+      if ((command.includes('/') || command.includes('\\')) && !fs.existsSync(command)) {
+        throw new Error(`Node/CLI binary not found: ${command}`);
+      }
 
       this.logManager.append(id, `[Desktop] Spawning via interface-cli: ${command} ${args.join(' ')}`);
 
       const child = spawn(command, args, {
-        cwd: bridge?.projectDir || process.cwd(),
+        cwd: spawnCwd,
         env: {
           ...process.env,
           ...extraEnv,
@@ -511,6 +526,10 @@ export class ServiceSupervisor {
         this.startingIds.delete(id);
         void this.refreshSnapshot();
       }, 1500).unref();
+
+      if (kind === 'mcp-gateway' && config.gateway.ngrokEnabled) {
+        void this.ensureGatewayNgrokTunnel();
+      }
 
       return await this.refreshSnapshot();
     } catch (err: any) {
@@ -640,13 +659,25 @@ export class ServiceSupervisor {
 
   public async generateBridgeConfig(bridge: BridgeProfile): Promise<string> {
     const config = this.configStore.load();
+    const resolvedProjectDir = resolveUserPath(bridge.projectDir);
+    const resolvedConfigPath = bridge.configPath?.trim()
+      ? resolveUserPath(bridge.configPath)
+      : path.join(resolvedProjectDir, 'mcp-config.json');
+
+    if (!fs.existsSync(resolvedProjectDir)) {
+      throw new Error(`Project directory does not exist: ${resolvedProjectDir}`);
+    }
+    if (!fs.statSync(resolvedProjectDir).isDirectory()) {
+      throw new Error(`Project path is not a directory: ${resolvedProjectDir}`);
+    }
+
     const cliInfo = await this.ensureCliAvailable(config);
     const cliArgs = [
       'generate-config',
       '--project-dir',
-      bridge.projectDir,
+      resolvedProjectDir,
       '--config',
-      bridge.configPath,
+      resolvedConfigPath,
       '--port-ws',
       String(config.gateway.wsPort),
       '--workspace-id',
@@ -659,10 +690,13 @@ export class ServiceSupervisor {
       bridge.gatewayUrl || `ws://localhost:${config.gateway.wsPort}`,
     ];
     const { command, args, extraEnv } = buildCliCommandArgs(cliInfo, cliArgs);
+    if ((command.includes('/') || command.includes('\\')) && !fs.existsSync(command)) {
+      throw new Error(`Node/CLI binary not found: ${command}`);
+    }
 
     return await new Promise<string>((resolve, reject) => {
       const proc = spawn(command, args, {
-        cwd: bridge.projectDir,
+        cwd: resolvedProjectDir,
         env: { ...process.env, ...extraEnv },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -672,7 +706,7 @@ export class ServiceSupervisor {
       proc.on('exit', (code) => {
         if (code === 0) {
           this.logManager.append(`bridge:${bridge.id}`, output);
-          resolve(bridge.configPath);
+          resolve(resolvedConfigPath);
         } else {
           reject(new Error(output || `generate-config exited with code ${code}`));
         }
@@ -681,7 +715,93 @@ export class ServiceSupervisor {
     });
   }
 
+  private async ensureGatewayNgrokTunnel(): Promise<void> {
+    const config = this.configStore.load();
+    const existing = await fetchNgrokTunnelInfo(800);
+    if (existing && tunnelMatchesPort(existing.addr, config.gateway.httpPort)) {
+      return;
+    }
+    await this.generateGatewayNgrokUrl();
+  }
+
+  public async generateGatewayNgrokUrl(options?: {
+    regenerate?: boolean;
+  }): Promise<DesktopSnapshot> {
+    if (this.activeNgrokPromise) {
+      return await this.activeNgrokPromise;
+    }
+
+    this.activeNgrokPromise = (async () => {
+      const config = this.configStore.load();
+      this.ngrokError = null;
+
+      try {
+        // Ensure mcp-gateway is running so the generated ngrok URL immediately serves /mcp & /sse
+        let gwHealth = await fetchJson<GatewayHealthResponse>(
+          `http://127.0.0.1:${config.gateway.httpPort}/health`
+        );
+        if (!gwHealth) {
+          this.logManager.append(
+            'mcp-gateway',
+            '[Ngrok] Starting mcp-gateway before generating ngrok URL...'
+          );
+          await this.startService('mcp-gateway');
+          for (let i = 0; i < 12; i++) {
+            await new Promise((r) => setTimeout(r, 400));
+            gwHealth = await fetchJson<GatewayHealthResponse>(
+              `http://127.0.0.1:${config.gateway.httpPort}/health`
+            );
+            if (gwHealth) break;
+          }
+          if (!gwHealth) {
+            const startErr = this.lastErrors.get('mcp-gateway');
+            throw new Error(
+              startErr
+                ? `mcp-gateway failed to start: ${startErr}`
+                : `mcp-gateway did not respond on port ${config.gateway.httpPort}`
+            );
+          }
+        }
+
+        const cliInfo = resolveInterfaceCli(config.cliPathOverride, config.nodePathOverride);
+        const publicUrl = await this.ngrokController.startTunnel({
+          port: config.gateway.httpPort,
+          authtoken: config.gateway.ngrokAuthtoken,
+          enrichedPath: cliInfo.enrichedPath,
+          npmPath: cliInfo.npmPath,
+          regenerate: Boolean(options?.regenerate),
+          onLog: (line) => this.logManager.append('mcp-gateway', `[Ngrok] ${line}`),
+          onExit: () => {
+            void this.refreshSnapshot();
+          },
+        });
+        this.logManager.append('mcp-gateway', `[Ngrok] Public tunnel active: ${publicUrl}`);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.ngrokError = message;
+        this.logManager.append('mcp-gateway', `[Ngrok] Error: ${message}`);
+      }
+
+      return await this.refreshSnapshot();
+    })();
+
+    try {
+      return await this.activeNgrokPromise;
+    } finally {
+      this.activeNgrokPromise = null;
+    }
+  }
+
+  public async stopGatewayNgrokTunnel(): Promise<DesktopSnapshot> {
+    const config = this.configStore.load();
+    this.ngrokError = null;
+    await this.ngrokController.stopTunnel(config.gateway.httpPort);
+    this.logManager.append('mcp-gateway', '[Ngrok] Public tunnel stopped.');
+    return await this.refreshSnapshot();
+  }
+
   public shutdownOwnedChildren(): void {
+    this.ngrokController.killOwnedChildSync();
     for (const [id, record] of this.children.entries()) {
       this.logManager.append(id, '[Desktop] App quitting: stopping GUI-owned child process...');
       try {
