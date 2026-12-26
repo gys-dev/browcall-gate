@@ -12,10 +12,10 @@ import { DecoderPlain } from '../../common/html-decoder/decoder-plain';
 import { DecoderMarkdown } from '../../common/html-decoder/decoder-markdown';
 import { DecoderJson } from '../../common/html-decoder/decoder-json';
 import {
-    appendSummaryHistoryEntry,
     buildCompactReloadPrompt,
+    buildCurrentTaskUpdatePrompt,
     buildDomCompactSummary,
-    buildInTabCompactionPrompt,
+    buildProjectInfoCompactionPrompt,
     ContextLimitDetectionResult,
     ContextRotationConfig,
     DEFAULT_CONTEXT_ROTATION_CONFIG,
@@ -25,7 +25,12 @@ import {
     formatSummaryHistoryForReload,
     getContextRotationConfig,
     getSummaryHistory,
+    getSummarySlots,
+    resolveEffectiveHistoryScope,
+    splitSummarySlots,
     subscribeContextRotationConfig,
+    truncateToCharBudget,
+    upsertSummarySlot,
 } from '../../common/context-rotation';
 
 interface PendingCompactReloadPayload {
@@ -55,6 +60,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
     private turnsSinceLastSummary = 0;
     private rotationCount = 0;
     private lastRotatedAt = '';
+    private sessionBaselineDomTurns = 0;
 
     constructor() {
         super();
@@ -63,13 +69,13 @@ export class OpenAIContentApp extends ContentAppAbstract {
 
     init() {
         super.init();
-        void getContextRotationConfig().then((cfg) => {
+        void getContextRotationConfig(this.host).then((cfg) => {
             this.rotationConfig = cfg;
         });
         this.unsubscribeRotationConfig?.();
         this.unsubscribeRotationConfig = subscribeContextRotationConfig((cfg) => {
             this.rotationConfig = cfg;
-        });
+        }, this.host);
     }
 
     protected override onDisconnected(): void {
@@ -81,6 +87,12 @@ export class OpenAIContentApp extends ContentAppAbstract {
         this.popupObserver = undefined;
         this.isRotating = false;
         this.resumeHandled = false;
+        this.switchedAwayForCurrentTask = false;
+        this.sessionBaselineDomTurns = 0;
+        this.totalTurnsInThread = 0;
+        this.turnsSinceLastSummary = 0;
+        this.rotationCount = 0;
+        this.lastRotatedAt = '';
     }
 
     protected setupUI() {
@@ -160,13 +172,64 @@ export class OpenAIContentApp extends ContentAppAbstract {
 
     isResponseComplete(): boolean {
         const composingState = this.queryFirst('composingState');
-        const latestElement = this.getLastResponse()?.parentElement?.parentElement;
-        const lastNodeSelector = this.getSelector('lastNode');
-        const closeState = lastNodeSelector ? latestElement?.querySelector(lastNodeSelector) : null;
-
-        if (!composingState && closeState) {
-            return true;
+        if (composingState) {
+            return false;
         }
+
+        const lastResponse = this.getLastResponse();
+        if (!lastResponse) {
+            return false;
+        }
+
+        const turnRoot = lastResponse.closest(
+            '[data-talvt-turn-state], [data-testid^="conversation-turn-"], article'
+        );
+        if (
+            turnRoot?.hasAttribute('data-talvt-turn-state') &&
+            turnRoot.getAttribute('data-talvt-turn-state') !== 'complete'
+        ) {
+            return false;
+        }
+
+        const isAssistantMarker = (el: Element): boolean =>
+            !el.closest(
+                '[data-transcript-key^="user-message"], [data-user-message-bubble], [data-message-author-role="user"]'
+            );
+
+        const searchRoots: Element[] = [lastResponse];
+        const legacyParent = lastResponse.parentElement?.parentElement;
+        if (
+            legacyParent &&
+            legacyParent !== document.body &&
+            legacyParent.tagName !== 'MAIN' &&
+            !searchRoots.includes(legacyParent)
+        ) {
+            searchRoots.push(legacyParent);
+        }
+        if (turnRoot && !searchRoots.includes(turnRoot)) {
+            searchRoots.push(turnRoot);
+        }
+
+        const lastNodeSelector = this.getSelector('lastNode');
+        if (lastNodeSelector) {
+            for (const root of searchRoots) {
+                try {
+                    const matches = Array.from(root.querySelectorAll(lastNodeSelector));
+                    if (matches.some(isAssistantMarker)) {
+                        return true;
+                    }
+                } catch {
+                    // ignore invalid selector
+                }
+            }
+        }
+
+        if (turnRoot?.getAttribute('data-talvt-turn-state') === 'complete') {
+            return Array.from(turnRoot.querySelectorAll('.turn-action-controls')).some(
+                isAssistantMarker
+            );
+        }
+
         return false;
     }
 
@@ -787,21 +850,36 @@ export class OpenAIContentApp extends ContentAppAbstract {
         });
     }
 
-    private extractAiCompactText(raw: string): string {
+    private extractAiCompactText(
+        raw: string,
+        tag: 'project_info' | 'current_task' | 'session_compact' = 'session_compact',
+        maxChars = this.rotationConfig.currentTaskMaxChars,
+        noTruncate = this.rotationConfig.noTruncateHistory
+    ): string {
         const trimmed = (raw || '').trim();
         if (!trimmed) return '';
-        const match = trimmed.match(/<session_compact>([\s\S]*?)<\/session_compact>/i);
-        return (match ? match[1] : trimmed)
-            .trim()
-            .slice(0, this.rotationConfig.summaryTargetChars + 500);
+        const primaryRegex = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i');
+        const primaryMatch = trimmed.match(primaryRegex);
+        const fallbackMatch =
+            !primaryMatch && tag !== 'session_compact'
+                ? trimmed.match(/<session_compact>([\s\S]*?)<\/session_compact>/i)
+                : null;
+        const extracted = (primaryMatch?.[1] ?? fallbackMatch?.[1] ?? trimmed).trim();
+        return noTruncate ? extracted : truncateToCharBudget(extracted, maxChars);
     }
 
     /**
      * Emits an in-conversation summary prompt directly inside this ChatGPT chat,
-     * waits for ChatGPT's reply, and appends it to chrome.storage.local history.
+     * waits for ChatGPT's reply, and upserts the target slot in chrome.storage.local:
+     * - Initial batch (when project_info is empty): edits Project Information first.
+     * - Subsequent batches: modifies Current Task in-place.
      */
-    private async runAndStoreInChatSummary(source: 'auto_5_turns' | 'manual' = 'auto_5_turns'): Promise<{
+    private async runAndStoreInChatSummary(
+        source: 'auto_batch' | 'auto_5_turns' | 'manual' = 'auto_batch',
+        targetSlot?: 'project_info' | 'current_task'
+    ): Promise<{
         ok: boolean;
+        slot?: 'project_info' | 'current_task';
         hitLimit?: boolean;
         popupNewChatButton?: HTMLElement | null;
         error?: string;
@@ -815,12 +893,43 @@ export class OpenAIContentApp extends ContentAppAbstract {
             };
         }
 
-        setOccupied(true, 'SUMMARIZING...');
+        const activeTabId = this.windowSession?.tabId;
+        const activeWorkspaceId = this.boundWorkspaceId || this.windowSession?.workspaceId;
+        const historyScope = await resolveEffectiveHistoryScope({
+            tabId: activeTabId,
+            workspaceId: activeWorkspaceId,
+            defaultScope: this.rotationConfig.defaultHistoryScope,
+        });
+        const noTruncate = this.rotationConfig.noTruncateHistory;
+        const slots = await getSummarySlots(activeWorkspaceId, activeTabId, historyScope);
+        const slot: 'project_info' | 'current_task' =
+            targetSlot ?? (!slots.projectInfo?.summary ? 'project_info' : 'current_task');
+        const maxChars =
+            slot === 'project_info'
+                ? this.rotationConfig.projectInfoMaxChars
+                : this.rotationConfig.currentTaskMaxChars;
+
+        setOccupied(
+            true,
+            slot === 'project_info' ? 'SAVING PROJECT INFO...' : 'UPDATING TASK...'
+        );
         const prevResponses = this.queryAll('response').length;
-        const prompt = buildInTabCompactionPrompt(this.rotationConfig.summaryTargetChars);
+        const prompt =
+            slot === 'project_info'
+                ? buildProjectInfoCompactionPrompt(
+                      maxChars,
+                      targetSlot === 'project_info' ? slots.projectInfo?.summary : undefined,
+                      { noTruncate }
+                  )
+                : buildCurrentTaskUpdatePrompt(
+                      maxChars,
+                      slots.currentTask?.summary,
+                      this.rotationConfig.summaryIntervalTurns,
+                      { noTruncate }
+                  );
         const submitted = await this.submitPromptText(prompt);
         if (!submitted) {
-            return { ok: false, error: 'Failed to submit summary prompt' };
+            return { ok: false, slot, error: 'Failed to submit summary prompt' };
         }
 
         const result = await this.waitForNextAssistantResponse(
@@ -830,59 +939,99 @@ export class OpenAIContentApp extends ContentAppAbstract {
         if (result.hitLimit) {
             return {
                 ok: false,
+                slot,
                 hitLimit: true,
                 popupNewChatButton: result.popupNewChatButton,
             };
         }
 
-        const summaryText = this.extractAiCompactText(result.text);
+        const summaryText = this.extractAiCompactText(result.text, slot, maxChars, noTruncate);
         if (!summaryText) {
-            return { ok: false, error: 'Empty summary response from ChatGPT' };
+            return { ok: false, slot, error: 'Empty summary response from ChatGPT' };
         }
 
         const turnEnd = Math.max(1, this.totalTurnsInThread);
         const span = Math.max(1, this.turnsSinceLastSummary || this.rotationConfig.summaryIntervalTurns);
         const turnStart = Math.max(1, turnEnd - span + 1);
 
-        await appendSummaryHistoryEntry({
+        await upsertSummarySlot({
+            slot,
             summary: summaryText,
             turnStart,
             turnEnd,
+            maxChars,
+            noTruncate,
             enabled: true,
             source,
+            provider: this.host,
+            workspaceId: activeWorkspaceId,
+            tabId: activeTabId,
+            scope: historyScope,
         });
 
         this.turnsSinceLastSummary = 0;
-        return { ok: true };
+        return { ok: true, slot };
     }
 
-    /**
-     * Loads the user-reviewable/editable Summary History from extension storage first.
-     * Falls back to backend/DOM transcript compact only when stored history is empty.
-     */
-    private async acquireReloadContext(): Promise<ReloadContextResult> {
-        let historyText = '';
-        try {
-            const entries = await getSummaryHistory();
-            historyText = formatSummaryHistoryForReload(entries);
-        } catch (err) {
-            log('Failed to load summary history from storage:', err);
-        }
-
+    private extractDomTurnsFromPage() {
         const assistantDomSelectors = Array.from(
             new Set([
                 ...this.getSelectorList('response').filter((s) => !s.includes(':nth-last-child')),
                 '[data-message-author-role="assistant"]',
             ])
         );
-        const domTurns =
-            !historyText || this.turnsSinceLastSummary > 0
-                ? extractChatGPTDomTurns(
-                      document,
-                      this.getSelectorList('userMessage'),
-                      assistantDomSelectors
-                  )
-                : [];
+        return extractChatGPTDomTurns(
+            document,
+            this.getSelectorList('userMessage'),
+            assistantDomSelectors
+        );
+    }
+
+    private isTaskAborted(taskUuid?: string): boolean {
+        if (this.stopped) return true;
+        const activeUuid = this.getCurrentMessageUuid();
+        return Boolean(taskUuid && activeUuid && activeUuid !== taskUuid);
+    }
+
+    /**
+     * Loads the bounded two-slot Summary History from extension storage first.
+     * Falls back to backend/DOM transcript compact only when stored history is empty.
+     */
+    private async acquireReloadContext(): Promise<ReloadContextResult> {
+        const noTruncate = this.rotationConfig.noTruncateHistory;
+        const maxHistoryChars = this.rotationConfig.maxReloadHistoryChars;
+        const maxSystemChars = this.rotationConfig.maxReloadSystemChars;
+        const activeTabId = this.windowSession?.tabId;
+        const activeWorkspaceId = this.boundWorkspaceId || this.windowSession?.workspaceId;
+        const historyScope = await resolveEffectiveHistoryScope({
+            tabId: activeTabId,
+            workspaceId: activeWorkspaceId,
+            defaultScope: this.rotationConfig.defaultHistoryScope,
+        });
+        let historyText = '';
+        try {
+            const entries = await getSummaryHistory(activeWorkspaceId, activeTabId, historyScope);
+            historyText = formatSummaryHistoryForReload(entries, null, {
+                maxTotalChars: maxHistoryChars,
+                projectInfoMaxChars: this.rotationConfig.projectInfoMaxChars,
+                currentTaskMaxChars: this.rotationConfig.currentTaskMaxChars,
+                noTruncate,
+            });
+        } catch (err) {
+            log('Failed to load summary history from storage:', err);
+        }
+
+        let domTurns: ReturnType<typeof extractChatGPTDomTurns> = [];
+        if (!historyText || this.turnsSinceLastSummary > 0) {
+            const allDomTurns = this.extractDomTurnsFromPage();
+            if (allDomTurns.length < this.sessionBaselineDomTurns) {
+                this.sessionBaselineDomTurns = 0;
+            }
+            domTurns =
+                this.sessionBaselineDomTurns > 0
+                    ? allDomTurns.slice(this.sessionBaselineDomTurns)
+                    : allDomTurns;
+        }
 
         let backendResult: {
             compactSummary?: string;
@@ -895,7 +1044,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
                 CommuteEvent.ContextCompactResponse,
                 {
                     domTurns,
-                    targetChars: this.rotationConfig.summaryTargetChars,
+                    targetChars: noTruncate ? 100_000 : maxHistoryChars,
                 },
                 15_000
             );
@@ -903,38 +1052,60 @@ export class OpenAIContentApp extends ContentAppAbstract {
             log('Backend ContextCompactRequest unavailable:', err);
         }
 
+        const boundedSystemPrompt =
+            backendResult?.systemPrompt && (noTruncate || maxSystemChars > 0)
+                ? noTruncate
+                    ? backendResult.systemPrompt
+                    : truncateToCharBudget(backendResult.systemPrompt, maxSystemChars)
+                : undefined;
+
         if (historyText) {
             let combinedSummary = historyText;
-            if (this.turnsSinceLastSummary > 0 && domTurns.length > 0) {
+            const recentHeader = '[Unsummarized Recent Turns]';
+            const remainingBudget = maxHistoryChars - historyText.length - recentHeader.length - 4;
+            if (
+                this.turnsSinceLastSummary > 0 &&
+                domTurns.length > 0 &&
+                (noTruncate || remainingBudget >= 200)
+            ) {
                 const recentTurnCount = Math.min(domTurns.length, this.turnsSinceLastSummary * 2);
                 const recentDom = domTurns.slice(-recentTurnCount);
-                const recentExcerpt = buildDomCompactSummary(
-                    recentDom,
-                    Math.min(1200, Math.floor(this.rotationConfig.summaryTargetChars * 0.5))
-                );
+                const recentExcerpt = noTruncate
+                    ? recentDom
+                          .map((t) => `${t.role === 'user' ? 'User' : 'Assistant'}: ${t.text}`)
+                          .join('\n')
+                    : buildDomCompactSummary(recentDom, Math.min(1000, remainingBudget));
                 if (recentExcerpt) {
-                    combinedSummary = `${historyText}\n\n[Unsummarized Recent Turns]\n${recentExcerpt}`;
+                    const combined = `${historyText}\n\n${recentHeader}\n${recentExcerpt}`;
+                    combinedSummary = noTruncate
+                        ? combined
+                        : truncateToCharBudget(combined, maxHistoryChars);
                 }
             }
             return {
-                compactSummary: combinedSummary,
-                systemPrompt: backendResult?.systemPrompt,
+                compactSummary: noTruncate
+                    ? combinedSummary
+                    : truncateToCharBudget(combinedSummary, maxHistoryChars),
+                systemPrompt: boundedSystemPrompt,
             };
         }
 
         if (backendResult?.compactSummary) {
             return {
-                compactSummary: backendResult.compactSummary,
-                systemPrompt: backendResult.systemPrompt,
+                compactSummary: noTruncate
+                    ? backendResult.compactSummary
+                    : truncateToCharBudget(backendResult.compactSummary, maxHistoryChars),
+                systemPrompt: boundedSystemPrompt,
             };
         }
 
+        const domSummary = buildDomCompactSummary(
+            domTurns,
+            noTruncate ? Math.max(maxHistoryChars, 20_000) : maxHistoryChars
+        );
         return {
-            compactSummary: buildDomCompactSummary(
-                domTurns,
-                this.rotationConfig.summaryTargetChars
-            ),
-            systemPrompt: backendResult?.systemPrompt,
+            compactSummary: noTruncate ? domSummary : truncateToCharBudget(domSummary, maxHistoryChars),
+            systemPrompt: boundedSystemPrompt,
         };
     }
 
@@ -1021,6 +1192,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
             !limit.limitReached &&
             !limit.isComposerLocked
         ) {
+            this.sessionBaselineDomTurns = 0;
             return true;
         }
 
@@ -1031,6 +1203,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
         if (candidate) {
             candidate.click();
             if (await this.waitForBlankNewChat(initialUrl, initialResponseCount, 3000)) {
+                this.sessionBaselineDomTurns = 0;
                 return true;
             }
         }
@@ -1077,7 +1250,11 @@ export class OpenAIContentApp extends ContentAppAbstract {
         const ready = await this.waitForInputReady(15_000);
         if (!ready) return false;
 
-        const reloadPrompt = buildCompactReloadPrompt(compactSummary, systemPrompt);
+        const reloadPrompt = buildCompactReloadPrompt(compactSummary, systemPrompt, {
+            maxSystemChars: this.rotationConfig.maxReloadSystemChars,
+            maxHistoryChars: this.rotationConfig.maxReloadHistoryChars,
+            noTruncate: this.rotationConfig.noTruncateHistory,
+        });
         for (let attempt = 0; attempt < 2; attempt++) {
             if (attempt > 0) {
                 await sleep(800);
@@ -1148,17 +1325,23 @@ export class OpenAIContentApp extends ContentAppAbstract {
             await sleep(250);
         }
 
-        if (!pending) return;
+        if (!pending) {
+            if (this.totalTurnsInThread === 0 && this.sessionBaselineDomTurns === 0) {
+                this.sessionBaselineDomTurns = this.extractDomTurnsFromPage().length;
+            }
+            return;
+        }
 
         if (this.isRotating) return;
         this.isRotating = true;
+        this.sessionBaselineDomTurns = 0;
         setOccupied(true, 'RELOADING HISTORY...');
         try {
             // Give a newly opened ChatGPT tab a brief window to finish React hydration
             await sleep(500);
 
             const reloaded = await this.seedCompactIntoNewChat(
-                pending.compactSummary,
+                pending.compactSummary || '',
                 pending.systemPrompt
             );
 
@@ -1298,7 +1481,15 @@ export class OpenAIContentApp extends ContentAppAbstract {
     }
 
     async getContextStatus(): Promise<Record<string, unknown>> {
-        const entries = await getSummaryHistory();
+        const activeTabId = this.windowSession?.tabId;
+        const activeWorkspaceId = this.boundWorkspaceId || this.windowSession?.workspaceId;
+        const historyScope = await resolveEffectiveHistoryScope({
+            tabId: activeTabId,
+            workspaceId: activeWorkspaceId,
+            defaultScope: this.rotationConfig.defaultHistoryScope,
+        });
+        const entries = await getSummaryHistory(activeWorkspaceId, activeTabId, historyScope);
+        const slots = splitSummarySlots(entries);
         return {
             supported: true,
             host: this.host,
@@ -1308,26 +1499,33 @@ export class OpenAIContentApp extends ContentAppAbstract {
             turnsSinceLastSummary: this.turnsSinceLastSummary,
             totalTurnsInThread: this.totalTurnsInThread,
             historyCount: entries.filter((e) => e.enabled).length,
+            hasProjectInfo: Boolean(slots.projectInfo?.summary),
+            hasCurrentTask: Boolean(slots.currentTask?.summary),
+            nextSummarySlot: slots.projectInfo?.summary ? 'current_task' : 'project_info',
             rotationCount: this.rotationCount,
             lastRotatedAt: this.lastRotatedAt || null,
             isRotating: this.isRotating,
         };
     }
 
-    async triggerManualSummary(): Promise<{ ok: boolean; error?: string }> {
+    async triggerManualSummary(
+        targetSlot?: 'project_info' | 'current_task'
+    ): Promise<{ ok: boolean; slot?: 'project_info' | 'current_task'; error?: string }> {
         if (this.isTaskBusy() || this.isRotating) {
             return { ok: false, error: 'Tab is currently busy' };
         }
         await this.occupyTab('SUMMARIZING...');
         try {
-            const res = await this.runAndStoreInChatSummary('manual');
+            const res = await this.runAndStoreInChatSummary('manual', targetSlot);
             if (res.hitLimit) {
                 await this.performSwitchAndReload('manual_summary_hit_limit', {
                     popupNewChatButton: res.popupNewChatButton,
                 });
-                return { ok: true };
+                return { ok: true, slot: res.slot };
             }
-            return res.ok ? { ok: true } : { ok: false, error: res.error || 'Summary failed' };
+            return res.ok
+                ? { ok: true, slot: res.slot }
+                : { ok: false, slot: res.slot, error: res.error || 'Summary failed' };
         } finally {
             await this.releaseTab();
         }
@@ -1372,9 +1570,9 @@ export class OpenAIContentApp extends ContentAppAbstract {
             return;
         }
 
-        // 2) Loop: every N conversations (default 5), emit an in-chat summary prompt and save to storage.
+        // 2) Loop: every N conversations (default 3), emit an in-chat summary prompt and save to storage.
         if (this.turnsSinceLastSummary >= this.rotationConfig.summaryIntervalTurns) {
-            const summaryRes = await this.runAndStoreInChatSummary('auto_5_turns');
+            const summaryRes = await this.runAndStoreInChatSummary('auto_batch');
             if (summaryRes.hitLimit) {
                 await this.performSwitchAndReload('summary_hit_limit', {
                     popupNewChatButton: summaryRes.popupNewChatButton,
@@ -1402,6 +1600,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
                     preCheck.popupDetected ? 'pre_send_popup' : 'pre_send_limit',
                     { popupNewChatButton: preCheck.popupNewChatButton }
                 );
+                if (this.isTaskAborted(payload.uuid)) return;
                 if (switchedToNewTab) {
                     this.switchedAwayForCurrentTask = true;
                     this.finishTask();
@@ -1420,6 +1619,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
             chunks: payload.streamChunks,
             signature: payload.streamSignature,
         });
+        if (this.isTaskAborted(payload.uuid)) return;
 
         if (!submitted) {
             // Confirm prompt wasn't actually delivered before retrying
@@ -1445,6 +1645,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
                 log('ChatGPT submit failed on attempt 1, retrying attempt 2...');
                 setOccupied(true, 'RETRYING (2/2)...');
                 await sleep(400);
+                if (this.isTaskAborted(payload.uuid)) return;
                 await this.start(payload, 2, hasSwitchedForTask);
                 return;
             }
@@ -1452,6 +1653,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
             if (this.rotationConfig.enabled && !hasSwitchedForTask) {
                 log('ChatGPT unreachable on 2nd attempt, forcing tab switch...');
                 const { switchedToNewTab } = await this.performSwitchAndReload('unreachable_2nd_attempt');
+                if (this.isTaskAborted(payload.uuid)) return;
                 if (switchedToNewTab) {
                     this.switchedAwayForCurrentTask = true;
                     this.finishTask();
@@ -1529,6 +1731,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
                 log('No reach/error on attempt 1, retrying attempt 2 in current tab...');
                 setOccupied(true, 'RETRYING (2/2)...');
                 await sleep(300);
+                if (this.isTaskAborted(activePayload.uuid)) return;
                 await this.start(activePayload, 2, hasSwitchedForTask);
                 return;
             }
@@ -1538,6 +1741,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
                     reason === 'limit' ? 'mid_request_limit' : 'unreachable_2nd_attempt',
                     { popupNewChatButton: popupBtn }
                 );
+                if (this.isTaskAborted(activePayload.uuid)) return;
                 if (switchedToNewTab) {
                     this.switchedAwayForCurrentTask = true;
                     this.finishTask();

@@ -2,7 +2,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
     buildCompactReloadPrompt,
+    buildCurrentTaskUpdatePrompt,
     buildDomCompactSummary,
+    buildProjectInfoCompactionPrompt,
     detectChatGPTContextLimit,
     detectChatGPTGeneralError,
     extractChatGPTDomTurns,
@@ -115,5 +117,30 @@ describe('chatgpt-detector', () => {
         expect(reloadPrompt).toContain('System: Be concise.');
         expect(reloadPrompt).toContain('[Previous Session Summary History — Reapplied]');
         expect(reloadPrompt).toContain('READY');
+    });
+
+    it('builds project_info & current_task compaction prompts and caps oversized reload text', () => {
+        const projPrompt = buildProjectInfoCompactionPrompt(1500);
+        expect(projPrompt).toContain('<project_info>');
+        expect(projPrompt).toContain('1500');
+
+        const taskPrompt = buildCurrentTaskUpdatePrompt(2000, 'Prior task: fixing auth', 3);
+        expect(taskPrompt).toContain('<current_task>');
+        expect(taskPrompt).toContain('last 3 turns');
+        expect(taskPrompt).toContain('Prior task: fixing auth');
+
+        const boundedReload = buildCompactReloadPrompt('H'.repeat(8000), 'S'.repeat(5000), {
+            maxSystemChars: 600,
+            maxHistoryChars: 1200,
+        });
+        expect(boundedReload.length).toBeLessThan(2100);
+
+        const strippedReload = buildCompactReloadPrompt(
+            '[Project Information]\nRepo',
+            "You are Claude Code, Anthropic's official CLI for Claude.\nLarge CLI instructions..."
+        );
+        expect(strippedReload).not.toContain('You are Claude Code');
+        expect(strippedReload).not.toContain('[System Instructions]');
+        expect(strippedReload).toContain('[Project Information]');
     });
 });

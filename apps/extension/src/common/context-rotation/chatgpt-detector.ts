@@ -1,3 +1,5 @@
+import { truncateToCharBudget } from './summary-history';
+
 export interface DomTurn {
     role: 'user' | 'assistant';
     text: string;
@@ -309,24 +311,111 @@ export function buildDomCompactSummary(turns: DomTurn[], targetChars = 2500): st
     return parts.join('\n\n').slice(0, budget);
 }
 
-export function buildInTabCompactionPrompt(targetChars = 2500): string {
+export function buildProjectInfoCompactionPrompt(
+    maxChars = 1_500,
+    existingProjectInfo?: string,
+    options: { noTruncate?: boolean } = {}
+): string {
+    const noTruncate = Boolean(options.noTruncate);
+    const lines = [
+        'Extract and preserve the durable Project Information from our conversation so far.',
+        noTruncate
+            ? 'Output ONLY inside <project_info>...</project_info> tags. Preserve the complete project overview, plan, architecture, and details without skipping or truncating important information.'
+            : `Output ONLY inside <project_info>...</project_info> tags, strictly under ${maxChars} characters.`,
+        'Include: (1) repository/app purpose & structure, (2) tech stack, build/test commands, and (3) key files, modules, active plan context, and architectural constraints.',
+        'Do NOT include greetings or extra commentary outside the tags.',
+    ];
+    const prior = (existingProjectInfo || '').trim();
+    if (prior) {
+        const formattedPrior = noTruncate ? prior : truncateToCharBudget(prior, Math.min(maxChars, 900));
+        lines.push(`Existing Project Info to refine/merge:\n${formattedPrior}`);
+    }
+    return lines.join('\n');
+}
+
+export function buildCurrentTaskUpdatePrompt(
+    maxChars = 2_000,
+    existingCurrentTask?: string,
+    batchTurns = 3,
+    options: { noTruncate?: boolean } = {}
+): string {
+    const noTruncate = Boolean(options.noTruncate);
+    const lines = [
+        `Update our Current Task & Plan checkpoint using the last ${batchTurns} turns (including any tool outputs or decisions).`,
+        noTruncate
+            ? 'Output ONLY inside <current_task>...</current_task> tags. Preserve the full active plan, all steps/statuses, exact file paths/symbols, open errors, and next steps without skipping or truncating plan items.'
+            : `Output ONLY inside <current_task>...</current_task> tags, strictly under ${maxChars} characters.`,
+        'Include: (1) active task goal & full plan, (2) completed steps & exact file paths/symbols changed, (3) open errors or blockers, and (4) immediate next step.',
+        noTruncate
+            ? 'Do not add greetings or extra commentary outside the tags.'
+            : 'Prune obsolete intermediate steps so this stays concise. Do not add greetings or extra commentary.',
+    ];
+    const prior = (existingCurrentTask || '').trim();
+    if (prior) {
+        const formattedPrior = noTruncate ? prior : truncateToCharBudget(prior, Math.min(maxChars, 1_200));
+        lines.push(`Previous Current Task state to update/merge:\n${formattedPrior}`);
+    }
+    return lines.join('\n');
+}
+
+export function buildInTabCompactionPrompt(targetChars = 2000): string {
     return [
-        'Summarize our last 5 conversations/turns (including any tool outputs or decisions) so we can keep an accurate, compact checkpoint.',
+        'Summarize our recent conversations/turns (including any tool outputs or decisions) so we can keep an accurate, compact checkpoint.',
         `Output ONLY inside <session_compact>...</session_compact> tags, strictly under ${targetChars} characters.`,
         'Include: (1) primary goal, (2) key decisions & constraints, (3) exact file paths, symbols, commands, or APIs discussed, and (4) current status & immediate next step.',
         'Do not add greetings or extra commentary.',
     ].join('\n');
 }
 
-export function buildCompactReloadPrompt(historySummary: string, systemPrompt?: string): string {
-    const sections: string[] = [];
-    if (systemPrompt && systemPrompt.trim()) {
-        sections.push(`[System Instructions]\n${systemPrompt.trim()}`);
+export interface CompactReloadPromptOptions {
+    maxSystemChars?: number;
+    maxHistoryChars?: number;
+    noTruncate?: boolean;
+}
+
+const AGENT_INIT_SYSTEM_PATTERNS: RegExp[] = [
+    /you are claude code,?\s+anthropic['’]?s official cli for claude/i,
+];
+const SYSTEM_REMINDER_BLOCK_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
+const ANTHROPIC_BILLING_HEADER_RE = /^x-anthropic-billing-header:[^\r\n]*\r?\n?/gim;
+
+function stripAgentInitSystemPrompt(rawSystem: string): string {
+    const trimmed = (rawSystem || '')
+        .replace(SYSTEM_REMINDER_BLOCK_RE, '')
+        .replace(ANTHROPIC_BILLING_HEADER_RE, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    if (!trimmed) return '';
+    if (!AGENT_INIT_SYSTEM_PATTERNS.some((re) => re.test(trimmed))) {
+        return trimmed;
     }
-    if (historySummary && historySummary.trim()) {
-        sections.push(
-            `[Previous Session Summary History — Reapplied]\n${historySummary.trim()}`
-        );
+    const markerIdx = trimmed.search(/\[Browcall (?:Tool Protocol|Agent Harness)\]/i);
+    return markerIdx >= 0 ? trimmed.slice(markerIdx).trim() : '';
+}
+
+export function buildCompactReloadPrompt(
+    historySummary: string,
+    systemPrompt?: string,
+    options: CompactReloadPromptOptions = {}
+): string {
+    const noTruncate = Boolean(options.noTruncate);
+    const maxSystemChars = options.maxSystemChars ?? 1_200;
+    const maxHistoryChars = options.maxHistoryChars ?? 3_800;
+    const sections: string[] = [];
+    const cleanedSystem = systemPrompt ? stripAgentInitSystemPrompt(systemPrompt) : '';
+    if (cleanedSystem && (noTruncate || maxSystemChars > 0)) {
+        const systemOut =
+            noTruncate || maxSystemChars <= 0
+                ? cleanedSystem
+                : truncateToCharBudget(cleanedSystem, maxSystemChars);
+        sections.push(`[System Instructions]\n${systemOut}`);
+    }
+    if (historySummary && historySummary.trim() && (noTruncate || maxHistoryChars > 0)) {
+        const trimmedHistory = historySummary.trim();
+        const historyOut = noTruncate
+            ? trimmedHistory
+            : truncateToCharBudget(trimmedHistory, maxHistoryChars);
+        sections.push(`[Previous Session Summary History — Reapplied]\n${historyOut}`);
     }
     sections.push(
         'Load this summary history as active context for upcoming messages in this new chat. Reply only with READY to confirm.'

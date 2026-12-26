@@ -1,6 +1,13 @@
 import { ConnectWindowEnum, TabSession } from "interfaces";
 import { log } from "./common/utils";
 import { groupTabByApiPort, ungroupTab } from "./common/tab-group";
+import {
+    clearSummaryHistory,
+    getContextRotationConfig,
+    migrateTabSummaryHistory,
+    promoteTabHistoryToWorkspace,
+    setTabHistoryScopeOverride,
+} from "./common/context-rotation";
 
 export interface PendingCompactReload {
     compactSummary: string;
@@ -41,9 +48,41 @@ async function ensureSession(tabId: number): Promise<TabSession | undefined> {
     return stored;
 }
 
-async function disconnectTabSession(tabId: number, closeTab = false) {
+async function disconnectTabSession(tabId: number, closeTab = false, clearHistory = false) {
     const session = await ensureSession(tabId);
+    const pendingReloadKey = getPendingReloadKey(tabId);
+    let pendingSwitchId: string | undefined;
+    try {
+        const storedPending = await chrome.storage.session.get(pendingReloadKey);
+        pendingSwitchId = (storedPending?.[pendingReloadKey] as PendingCompactReload | undefined)?.switchId;
+    } catch {
+        // ignore storage lookup errors
+    }
+
+    if (clearHistory) {
+        try {
+            const cfg = await getContextRotationConfig();
+            if (cfg.clearHistoryOnDisconnect) {
+                await clearSummaryHistory(tabId);
+                if (session?.workspaceId) {
+                    const otherTabUsesSameWorkspace = Array.from(activeSession.values()).some(
+                        (s) => s.tabId !== tabId && s.workspaceId === session.workspaceId
+                    );
+                    if (!otherTabUsesSameWorkspace) {
+                        await clearSummaryHistory(undefined, session.workspaceId, 'workspace');
+                    }
+                }
+            }
+            if (!pendingSwitchId) {
+                await setTabHistoryScopeOverride(tabId, 'default');
+            }
+        } catch (err) {
+            log("Failed to clear summary history on disconnect:", err);
+        }
+    }
+
     if (!session) {
+        await chrome.storage.session.remove(pendingReloadKey);
         log("No active session found for tabId:", tabId);
         return;
     }
@@ -52,7 +91,7 @@ async function disconnectTabSession(tabId: number, closeTab = false) {
     activeSession.delete(tabId);
     await chrome.storage.session.remove([
         getSessionStorageKey(tabId),
-        getPendingReloadKey(tabId),
+        pendingReloadKey,
     ]);
 
     const hasOtherTabForPort = Array.from(activeSession.values()).some(s => s.socketPort === socketPort);
@@ -74,7 +113,7 @@ async function disconnectTabSession(tabId: number, closeTab = false) {
     }
     try {
         await chrome.tabs.sendMessage(tabId, {
-            payload: tabId,
+            payload: { tabId, switchId: pendingSwitchId },
             source: ConnectWindowEnum.Disconnected
         });
     } catch {
@@ -94,15 +133,25 @@ chrome.runtime.onMessage.addListener((event, sender, callback) => {
     log('background.ts onMessage', event, sender, callback);
     switch (event.source) {
         case ConnectWindowEnum.NewSession: {
-            const { apiPort, tabId, socketPort } = event.payload || {};
+            const { apiPort, tabId, socketPort, workspaceId, projectDir } = event.payload || {};
             if (!apiPort || !socketPort || !tabId) {
                 return;
             }
 
+            const normalizedWorkspaceId =
+                typeof workspaceId === 'string' && workspaceId.trim()
+                    ? workspaceId.trim()
+                    : undefined;
+            const normalizedProjectDir =
+                typeof projectDir === 'string' && projectDir.trim()
+                    ? projectDir.trim()
+                    : undefined;
             const session: TabSession = {
                 tabId,
                 apiPort,
                 socketPort,
+                ...(normalizedWorkspaceId ? { workspaceId: normalizedWorkspaceId } : {}),
+                ...(normalizedProjectDir ? { projectDir: normalizedProjectDir } : {}),
             };
             activeSession.set(tabId, session);
             chrome.storage.session.set({
@@ -116,7 +165,45 @@ chrome.runtime.onMessage.addListener((event, sender, callback) => {
             }
 
             void groupTabByApiPort(tabId, Number(apiPort));
+            if (normalizedWorkspaceId) {
+                void promoteTabHistoryToWorkspace(tabId, normalizedWorkspaceId);
+            }
             log("New session created:", sessionMessage);
+            break;
+        }
+        case ConnectWindowEnum.UpdateSessionWorkspace: {
+            const tabId = event.payload?.tabId || sender.tab?.id;
+            if (!tabId) break;
+            const rawWs = event.payload?.workspaceId;
+            const workspaceId = typeof rawWs === 'string' && rawWs.trim() ? rawWs.trim() : undefined;
+            const rawProjectDir = event.payload?.projectDir;
+            const projectDir =
+                typeof rawProjectDir === 'string' && rawProjectDir.trim()
+                    ? rawProjectDir.trim()
+                    : undefined;
+            void ensureSession(tabId).then(async (session) => {
+                if (!session) return;
+                const updated: TabSession = {
+                    ...session,
+                    workspaceId,
+                    ...(projectDir !== undefined ? { projectDir } : {}),
+                };
+                activeSession.set(tabId, updated);
+                await chrome.storage.session.set({
+                    [getSessionStorageKey(tabId)]: updated,
+                });
+                if (workspaceId) {
+                    await promoteTabHistoryToWorkspace(tabId, workspaceId);
+                }
+                try {
+                    await chrome.runtime.sendMessage({
+                        source: ConnectWindowEnum.UpdateSessionWorkspace,
+                        payload: { tabId, workspaceId, projectDir: updated.projectDir },
+                    });
+                } catch {
+                    // popup may be closed
+                }
+            });
             break;
         }
         case ConnectWindowEnum.GetSession: {
@@ -138,7 +225,7 @@ chrome.runtime.onMessage.addListener((event, sender, callback) => {
         case ConnectWindowEnum.Disconnect: {
             const tabId = event.payload?.tabId || sender.tab?.id;
             if (tabId) {
-                void disconnectTabSession(tabId, false);
+                void disconnectTabSession(tabId, false, true);
             }
             break;
         }
@@ -215,6 +302,8 @@ chrome.runtime.onMessage.addListener((event, sender, callback) => {
                     tabId: newTab.id,
                     apiPort: oldSession.apiPort,
                     socketPort: oldSession.socketPort,
+                    ...(oldSession.workspaceId ? { workspaceId: oldSession.workspaceId } : {}),
+                    ...(oldSession.projectDir ? { projectDir: oldSession.projectDir } : {}),
                 };
                 activeSession.set(newTab.id, newSession);
 
@@ -224,6 +313,8 @@ chrome.runtime.onMessage.addListener((event, sender, callback) => {
                     switchId,
                     oldTabId,
                 };
+
+                await migrateTabSummaryHistory(oldTabId, newTab.id);
 
                 await chrome.storage.session.set({
                     [getSessionStorageKey(newTab.id)]: newSession,
@@ -236,7 +327,7 @@ chrome.runtime.onMessage.addListener((event, sender, callback) => {
 
                 await groupTabByApiPort(newTab.id, Number(newSession.apiPort));
                 await chrome.tabs.update(newTab.id, { url: targetUrl });
-                await disconnectTabSession(oldTabId, Boolean(closeOldTab));
+                await disconnectTabSession(oldTabId, Boolean(closeOldTab), true);
 
                 return { ok: true, newTabId: newTab.id };
             };
@@ -259,7 +350,7 @@ chrome.runtime.onMessage.addListener((event, sender, callback) => {
                 source: event.source,
                 payload: event.payload,
             }).then((resp) => callback(resp))
-              .catch((err) => callback({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+                .catch((err) => callback({ ok: false, error: err instanceof Error ? err.message : String(err) }));
             return true;
         }
 
@@ -346,4 +437,8 @@ chrome.runtime.onMessage.addListener((event, sender, callback) => {
         default:
             log("Unknown message source:", event.source);
     }
+});
+
+chrome.tabs?.onRemoved?.addListener((tabId) => {
+    void disconnectTabSession(tabId, false, true);
 });

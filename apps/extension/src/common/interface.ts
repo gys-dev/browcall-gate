@@ -12,6 +12,7 @@ export type StartPayload = {
     text: string;
     mode?: 'Search' | 'Research' | 'Labs';
     outputFormat?: 'plain' | 'json' | 'markdown' | 'image';
+    newThread?: boolean;
     streamChunks?: string[];
     streamSignature?: PromptTextSignature;
 };
@@ -22,4 +23,6 @@ export interface SessionPayload {
     apiPort: number
     socketPort: number
     tabId: number
+    workspaceId?: string
+    projectDir?: string
 }

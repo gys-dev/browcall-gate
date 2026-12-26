@@ -27,7 +27,10 @@ export function useSession() {
                 setSession(null)
             }
 
-            if (event.source === ConnectWindowEnum.NewSession) {
+            if (
+                event.source === ConnectWindowEnum.NewSession ||
+                event.source === ConnectWindowEnum.UpdateSessionWorkspace
+            ) {
                 getSession()
             }
         }
@@ -39,15 +42,49 @@ export function useSession() {
     const getSession = async () => {
         if (typeof sendMessage !== 'function') return;
 
-        const session = await sendMessage({
+        const session = (await sendMessage({
             source: ConnectWindowEnum.GetSession,
             payload: {
                 tabId
             }
-        })
+        })) as SessionPayload | null;
 
-        setSession((session as SessionPayload | null) || null)
+        if (session && (!session.workspaceId || !session.projectDir) && session.apiPort && typeof tabId === 'number') {
+            try {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), 800);
+                const res = await fetch(`http://localhost:${session.apiPort}/v1/browser/tabs`, {
+                    signal: controller.signal,
+                });
+                clearTimeout(timer);
+                if (res.ok) {
+                    const data = (await res.json()) as {
+                        tabs?: Array<{ tabId?: number; workspaceId?: string; projectDir?: string }>;
+                    };
+                    const match = (data.tabs || []).find((t) => t.tabId === tabId);
+                    const detectedWs = match?.workspaceId?.trim();
+                    const detectedDir = match?.projectDir?.trim();
+                    const wsChanged = Boolean(detectedWs && detectedWs !== session.workspaceId);
+                    const dirChanged = Boolean(detectedDir && detectedDir !== session.projectDir);
+                    if (wsChanged || dirChanged) {
+                        if (detectedWs) session.workspaceId = detectedWs;
+                        if (detectedDir) session.projectDir = detectedDir;
+                        await sendMessage({
+                            source: ConnectWindowEnum.UpdateSessionWorkspace,
+                            payload: {
+                                tabId,
+                                workspaceId: session.workspaceId,
+                                ...(session.projectDir ? { projectDir: session.projectDir } : {}),
+                            },
+                        });
+                    }
+                }
+            } catch {
+                // ignore if API server is offline
+            }
+        }
 
+        setSession(session || null)
     }
 
     return [sessionInfo]

@@ -6,10 +6,12 @@ import {
     appendSummaryHistoryEntry,
     DEFAULT_CONTEXT_ROTATION_CONFIG,
     getSummaryHistory,
-    SUMMARY_HISTORY_STORAGE_KEY,
+    getSummarySlots,
+    SUMMARY_HISTORY_BY_TAB_STORAGE_KEY,
+    upsertSummarySlot,
 } from '../../../common/context-rotation';
 
-describe('OpenAIContentApp 5-turn summary loop & limit/2nd-attempt switch', () => {
+describe('OpenAIContentApp 3-turn two-slot summary loop & in-tab switch', () => {
     let runtimeMessages: any[];
     let wsSent: any[];
     let mockWs: any;
@@ -141,7 +143,7 @@ describe('OpenAIContentApp 5-turn summary loop & limit/2nd-attempt switch', () =
         });
     }
 
-    it('runs in-chat summary in loop every 5 turns without switching tabs and stores in extension storage', async () => {
+    it('runs 3-turn in-chat summary loop: edits project_info first, then updates current_task in-place without switching tabs', async () => {
         mountChatDom(false);
 
         const app = new OpenAIContentApp();
@@ -149,7 +151,7 @@ describe('OpenAIContentApp 5-turn summary loop & limit/2nd-attempt switch', () =
         (app as any).windowSession = { tabId: 42, apiPort: 8766, socketPort: 8765 };
         (app as any).rotationConfig = {
             ...DEFAULT_CONTEXT_ROTATION_CONFIG,
-            summaryIntervalTurns: 5,
+            summaryIntervalTurns: 3,
         };
 
         let sidebarClicked = false;
@@ -158,50 +160,121 @@ describe('OpenAIContentApp 5-turn summary loop & limit/2nd-attempt switch', () =
         });
 
         let summaryCallCount = 0;
+        const submittedPrompts: string[] = [];
         document.getElementById('sendBtn')!.addEventListener('click', () => {
             summaryCallCount += 1;
+            const text = document.getElementById('prompt-textarea')!.textContent || '';
+            submittedPrompts.push(text);
             const main = document.querySelector('main')!;
             const reply = document.createElement('div');
             reply.setAttribute('data-chatgpt-assistant-response', '');
-            reply.innerHTML = `<session_compact>Loop summary #${summaryCallCount}</session_compact><div class="turn-action-controls"><button aria-label="Copy"></button></div>`;
+            if (summaryCallCount === 1) {
+                reply.innerHTML = `<project_info>Project: Browcall extension</project_info><div class="turn-action-controls"><button aria-label="Copy"></button></div>`;
+            } else {
+                reply.innerHTML = `<current_task>Task batch #${summaryCallCount}</current_task><div class="turn-action-controls"><button aria-label="Copy"></button></div>`;
+            }
             main.appendChild(reply);
         });
 
-        // Turns 1..4: must NOT summarize or switch
-        for (let i = 1; i <= 4; i++) {
+        // Turns 1..2: must NOT summarize or switch
+        for (let i = 1; i <= 2; i++) {
             (app as any).totalTurnsInThread = i;
             (app as any).turnsSinceLastSummary = i;
             await (app as any).onAfterTaskComplete({ uuid: `u-${i}`, text: `msg ${i}` });
         }
         expect(summaryCallCount).toBe(0);
         expect(sidebarClicked).toBe(false);
-        expect(await getSummaryHistory()).toHaveLength(0);
+        expect(await getSummaryHistory(undefined, 42)).toHaveLength(0);
 
-        // Turn 5: must emit summary prompt to same GPT chat & store in storage (NO tab switch)
-        (app as any).totalTurnsInThread = 5;
-        (app as any).turnsSinceLastSummary = 5;
-        await (app as any).onAfterTaskComplete({ uuid: 'u-5', text: 'msg 5' });
+        // Turn 3 (Batch 1): emits Project Information prompt first & saves project_info slot
+        (app as any).totalTurnsInThread = 3;
+        (app as any).turnsSinceLastSummary = 3;
+        await (app as any).onAfterTaskComplete({ uuid: 'u-3', text: 'msg 3' });
 
         expect(summaryCallCount).toBe(1);
+        expect(submittedPrompts[0]).toContain('<project_info>');
         expect(sidebarClicked).toBe(false);
         expect((app as any).turnsSinceLastSummary).toBe(0);
 
-        // Next loop: Turn 10 triggers again (turns 6-9 do not)
-        (app as any).totalTurnsInThread = 9;
-        (app as any).turnsSinceLastSummary = 4;
-        await (app as any).onAfterTaskComplete({ uuid: 'u-9', text: 'msg 9' });
+        // Turn 6 (Batch 2): emits Current Task update prompt & creates current_task slot
+        (app as any).totalTurnsInThread = 5;
+        (app as any).turnsSinceLastSummary = 2;
+        await (app as any).onAfterTaskComplete({ uuid: 'u-5', text: 'msg 5' });
         expect(summaryCallCount).toBe(1);
 
-        (app as any).totalTurnsInThread = 10;
-        (app as any).turnsSinceLastSummary = 5;
-        await (app as any).onAfterTaskComplete({ uuid: 'u-10', text: 'msg 10' });
+        (app as any).totalTurnsInThread = 6;
+        (app as any).turnsSinceLastSummary = 3;
+        await (app as any).onAfterTaskComplete({ uuid: 'u-6', text: 'msg 6' });
         expect(summaryCallCount).toBe(2);
+        expect(submittedPrompts[1]).toContain('<current_task>');
 
-        const stored = await getSummaryHistory();
+        // Turn 9 (Batch 3): updates Current Task in-place (still only 2 entries total)
+        (app as any).totalTurnsInThread = 9;
+        (app as any).turnsSinceLastSummary = 3;
+        await (app as any).onAfterTaskComplete({ uuid: 'u-9', text: 'msg 9' });
+        expect(summaryCallCount).toBe(3);
+        expect(submittedPrompts[2]).toContain('Task batch #2');
+
+        const stored = await getSummaryHistory(undefined, 42);
         expect(stored).toHaveLength(2);
-        expect(stored[0]).toMatchObject({ turnStart: 1, turnEnd: 5, summary: 'Loop summary #1' });
-        expect(stored[1]).toMatchObject({ turnStart: 6, turnEnd: 10, summary: 'Loop summary #2' });
-        expect(storageData[SUMMARY_HISTORY_STORAGE_KEY]).toBeDefined();
+        const slots = await getSummarySlots(undefined, 42);
+        expect(slots.projectInfo).toMatchObject({
+            slot: 'project_info',
+            turnStart: 1,
+            turnEnd: 3,
+            summary: 'Project: Browcall extension',
+        });
+        expect(slots.currentTask).toMatchObject({
+            slot: 'current_task',
+            turnStart: 7,
+            turnEnd: 9,
+            summary: 'Task batch #3',
+        });
+        expect(storageData[SUMMARY_HISTORY_BY_TAB_STORAGE_KEY]).toBeDefined();
+    });
+
+    it('caps oversized reload history and system prompt when seeding a new chat in current tab', async () => {
+        mountChatDom(true);
+
+        await upsertSummarySlot({
+            slot: 'project_info',
+            summary: 'P'.repeat(2000),
+            turnStart: 1,
+            turnEnd: 3,
+            maxChars: 1500,
+            tabId: 42,
+        });
+        await upsertSummarySlot({
+            slot: 'current_task',
+            summary: 'T'.repeat(2500),
+            turnStart: 4,
+            turnEnd: 6,
+            maxChars: 2000,
+            tabId: 42,
+        });
+
+        const app = new OpenAIContentApp();
+        (app as any).socket = mockWs;
+        (app as any).windowSession = { tabId: 42, apiPort: 8766, socketPort: 8765 };
+        (app as any).rotationConfig = {
+            ...DEFAULT_CONTEXT_ROTATION_CONFIG,
+            noTruncateHistory: false,
+            switchMode: 'in_tab_new_chat',
+            maxReloadHistoryChars: 1400,
+            maxReloadSystemChars: 400,
+        };
+
+        document.getElementById('bannerNewChat')!.addEventListener('click', () => {
+            wireBlankChatReply();
+        });
+
+        const res = await app.triggerManualContextRotate();
+        expect(res.ok).toBe(true);
+
+        const promptInput = document.getElementById('prompt-textarea')!;
+        expect(promptInput.textContent!.length).toBeLessThanOrEqual(2100);
+        expect(promptInput.textContent).toContain('[Project Information]');
+        expect(promptInput.textContent).toContain('[Current Task (Turns 4-6)]');
     });
 
     it('reapplies user-edited stored summary history when switching on "Context window full" popup', async () => {
@@ -212,6 +285,7 @@ describe('OpenAIContentApp 5-turn summary loop & limit/2nd-attempt switch', () =
             turnStart: 1,
             turnEnd: 5,
             source: 'edited',
+            tabId: 42,
         });
 
         const app = new OpenAIContentApp();
@@ -248,6 +322,7 @@ describe('OpenAIContentApp 5-turn summary loop & limit/2nd-attempt switch', () =
             turnStart: 1,
             turnEnd: 5,
             source: 'auto_5_turns',
+            tabId: 42,
         });
 
         // Lock composer so submitPromptText returns false on attempt 1 & attempt 2
@@ -283,6 +358,7 @@ describe('OpenAIContentApp 5-turn summary loop & limit/2nd-attempt switch', () =
             turnStart: 1,
             turnEnd: 5,
             source: 'auto_5_turns',
+            tabId: 42,
         });
 
         const app = new OpenAIContentApp();
@@ -304,6 +380,41 @@ describe('OpenAIContentApp 5-turn summary loop & limit/2nd-attempt switch', () =
         expect(switchMsg).toBeDefined();
         expect(switchMsg.payload.compactSummary).toContain('Stored summary for new Chrome tab');
         expect(switchMsg.payload.closeOldTab).toBe(true);
+    });
+
+    it('preserves complete plan without truncation or skipping when noTruncateHistory is enabled', async () => {
+        mountChatDom(true);
+        const fullPlan = `PLAN_START\n${'Step detail line. '.repeat(260)}\nPLAN_END`;
+
+        await upsertSummarySlot({
+            slot: 'current_task',
+            summary: fullPlan,
+            turnStart: 1,
+            turnEnd: 3,
+            noTruncate: true,
+            tabId: 42,
+        });
+
+        const app = new OpenAIContentApp();
+        (app as any).socket = mockWs;
+        (app as any).windowSession = { tabId: 42, apiPort: 8766, socketPort: 8765 };
+        (app as any).rotationConfig = {
+            ...DEFAULT_CONTEXT_ROTATION_CONFIG,
+            noTruncateHistory: true,
+            switchMode: 'in_tab_new_chat',
+        };
+
+        document.getElementById('bannerNewChat')!.addEventListener('click', () => {
+            wireBlankChatReply();
+        });
+
+        const res = await app.triggerManualContextRotate();
+        expect(res.ok).toBe(true);
+
+        const promptInput = document.getElementById('prompt-textarea')!;
+        expect(promptInput.textContent).toContain('PLAN_START');
+        expect(promptInput.textContent).toContain('PLAN_END');
+        expect(promptInput.textContent).not.toContain('...[truncated]');
     });
 
     it('never reloads the browser page when switching in-tab fails to find a New Chat button', async () => {
@@ -705,5 +816,98 @@ describe('OpenAIContentApp 5-turn summary loop & limit/2nd-attempt switch', () =
         expect(ok).toBe(true);
         expect(capturedInsertedText.replace(/\s+/g, '')).toBe(largePrompt.replace(/\s+/g, ''));
         void messageListener;
+    });
+
+    it('detects completion when .turn-action-controls sits on [data-talvt-turn-state="complete"] 5 levels above response', async () => {
+        document.body.innerHTML = `
+            <main>
+                <div class="group flex flex-col" data-talvt-turn-state="streaming" id="turnRoot">
+                    <div data-turn-transcript="live">
+                        <div class="l0nj51Mb">
+                            <div data-transcript-key="user-message-0">
+                                <div data-user-message-bubble="true">Hello</div>
+                                <div class="turn-action-controls">
+                                    <button aria-label="Copy message" data-state="closed"></button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="l0nj51Mb">
+                            <div data-transcript-key="assistant-message-0" data-turn-response="answer">
+                                <div class="BQZwFn7g">
+                                    <div data-chatgpt-assistant-response="">Streaming answer...</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div data-composer-input="">
+                    <div role="textbox" contenteditable="true" aria-label="Ask ChatGPT"></div>
+                </div>
+            </main>
+        `;
+
+        const app = new OpenAIContentApp();
+
+        // While streaming (even without Stop button), user-turn [data-state="closed"] must NOT trigger completion
+        expect(app.isResponseComplete()).toBe(false);
+
+        // If turn state changes to complete without assistant action controls, still wait for assistant controls
+        const turnRoot = document.getElementById('turnRoot')!;
+        turnRoot.setAttribute('data-talvt-turn-state', 'complete');
+        expect(app.isResponseComplete()).toBe(false);
+
+        // Once sibling .turn-action-controls mounts under [data-talvt-turn-state="complete"], completion is detected
+        const actions = document.createElement('div');
+        actions.className = 'turn-action-controls';
+        actions.innerHTML = '<button aria-label="Copy" data-state="closed"></button>';
+        turnRoot.appendChild(actions);
+        expect(app.isResponseComplete()).toBe(true);
+    });
+
+    it('excludes pre-existing DOM turns from previous sessions when starting a fresh session on an occupied tab', async () => {
+        document.body.innerHTML = `
+            <main>
+                <div data-message-author-role="user">Old session question</div>
+                <div data-message-author-role="assistant">Old session answer</div>
+                <div role="textbox" contenteditable="true" aria-label="Ask ChatGPT" id="prompt-textarea"></div>
+                <button type="submit" aria-label="Send" id="sendBtn">Send</button>
+            </main>
+        `;
+
+        const app = new OpenAIContentApp();
+        (app as any).socket = mockWs;
+        (app as any).windowSession = { tabId: 42, apiPort: 8766, socketPort: 8765 };
+
+        const baseSendMessage = (globalThis as any).chrome.runtime.sendMessage;
+        (globalThis as any).chrome.runtime.sendMessage = vi.fn(async (msg: any) => {
+            if (msg.source === ConnectWindowEnum.GetPendingCompactReload) {
+                return null;
+            }
+            return baseSendMessage(msg);
+        });
+
+        // Simulate fresh session start (no pending compact reload) on a tab with prior DOM turns
+        await (app as any).resumePendingCompactReload({ tabId: 42, apiPort: 8766, socketPort: 8765 });
+
+        await (app as any).acquireReloadContext();
+        const compactReqBefore = wsSent.filter((m) => m.type === CommuteEvent.ContextCompactRequest).pop();
+        expect(compactReqBefore.data.domTurns).toEqual([]);
+
+        // Now add a new turn belonging to the current session
+        const main = document.querySelector('main')!;
+        const newUser = document.createElement('div');
+        newUser.setAttribute('data-message-author-role', 'user');
+        newUser.textContent = 'Current session question';
+        const newAssistant = document.createElement('div');
+        newAssistant.setAttribute('data-message-author-role', 'assistant');
+        newAssistant.textContent = 'Current session answer';
+        main.appendChild(newUser);
+        main.appendChild(newAssistant);
+        (app as any).turnsSinceLastSummary = 1;
+
+        await (app as any).acquireReloadContext();
+        const compactReqAfter = wsSent.filter((m) => m.type === CommuteEvent.ContextCompactRequest).pop();
+        const sentTexts = compactReqAfter.data.domTurns.map((t: any) => t.text);
+        expect(sentTexts).toEqual(['Current session question', 'Current session answer']);
     });
 });

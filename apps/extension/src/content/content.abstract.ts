@@ -18,6 +18,7 @@ import {
 	ProviderSelectorMap,
 	resetProviderSelectors,
 	saveProviderSelectors,
+	SELECTOR_FIELD_META,
 	SelectorTestResult,
 	SelectorValue,
 	subscribeSelectorChanges,
@@ -28,7 +29,7 @@ import {
 export abstract class ContentAppAbstract {
 	abstract readonly host: Host;
 
-	protected socket!: WebSocket;
+	protected socket: WebSocket | null = null;
 	protected observer?: MutationObserver;
 	protected lastText = '';
 	protected stopped = false;
@@ -36,10 +37,12 @@ export abstract class ContentAppAbstract {
 	protected outputFormat = 'plain';
 	protected windowSession: TabSession | null = null;
 	protected selectors: ProviderSelectorMap = {};
+	protected boundWorkspaceId?: string;
 	private messageUuid?: string;
 	private unsubscribeSelectors?: () => void;
 	private heartbeatTimer?: ReturnType<typeof setInterval>;
 	private wsConnected = false;
+	private boundSockets = new WeakSet<WebSocket>();
 
 	private taskQueue: StartPayload[] = [];
 	private isProcessingQueue = false;
@@ -194,6 +197,10 @@ export abstract class ContentAppAbstract {
 	protected connect() {
 		const socket = WSSingleton.getSocket();
 		this.socket = socket;
+		if (this.boundSockets.has(socket)) {
+			return;
+		}
+		this.boundSockets.add(socket);
 		socket.addEventListener('open', () => log('WS connected'));
 		socket.addEventListener('error', (err) => log('WS error', err));
 		socket.addEventListener('close', () => {
@@ -247,6 +254,10 @@ export abstract class ContentAppAbstract {
 					void this.handleDomInspectRequest(wsPayload.data);
 				} else if (wsPayload.type === CommuteEvent.SelectorUpdate) {
 					void this.handleSelectorUpdateRequest(wsPayload.data);
+				} else if (wsPayload.type === CommuteEvent.SelectorHealthCheck) {
+					void this.handleSelectorHealthCheck(wsPayload.data);
+				} else if (wsPayload.type === CommuteEvent.WorkspaceBind) {
+					this.handleWorkspaceBind(wsPayload.data);
 				}
 			} catch (err) {
 				log('Invalid WS message', err);
@@ -267,7 +278,8 @@ export abstract class ContentAppAbstract {
 		timeoutMs = 15_000
 	): Promise<T> {
 		return new Promise<T>((resolve, reject) => {
-			if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+			const rpcSocket = this.socket;
+			if (!rpcSocket || rpcSocket.readyState !== WebSocket.OPEN) {
 				reject(new Error('WebSocket is not connected'));
 				return;
 			}
@@ -279,8 +291,8 @@ export abstract class ContentAppAbstract {
 
 			const cleanup = () => {
 				clearTimeout(timer);
-				this.socket.removeEventListener('message', onMessage);
-				this.socket.removeEventListener('close', onClose);
+				rpcSocket.removeEventListener('message', onMessage);
+				rpcSocket.removeEventListener('close', onClose);
 			};
 
 			const onClose = () => {
@@ -310,9 +322,9 @@ export abstract class ContentAppAbstract {
 				reject(new Error(`Timed out waiting for ${responseType}`));
 			}, timeoutMs);
 
-			this.socket.addEventListener('message', onMessage);
-			this.socket.addEventListener('close', onClose);
-			this.socket.send(
+			rpcSocket.addEventListener('message', onMessage);
+			rpcSocket.addEventListener('close', onClose);
+			rpcSocket.send(
 				JSON.stringify({
 					type: requestType,
 					data: {
@@ -344,8 +356,80 @@ export abstract class ContentAppAbstract {
 		return { ok: false, error: `Context auto-switch is not implemented for ${this.host}` };
 	}
 
-	async triggerManualSummary(): Promise<{ ok: boolean; error?: string }> {
+	async triggerManualSummary(
+		_targetSlot?: 'project_info' | 'current_task'
+	): Promise<{ ok: boolean; slot?: 'project_info' | 'current_task'; error?: string }> {
 		return { ok: false, error: `In-chat summary is not implemented for ${this.host}` };
+	}
+
+	private async handleSelectorHealthCheck(payload: { requestId?: string } | undefined) {
+		const requestId = payload?.requestId;
+		try {
+			const selectors = await getResolvedSelectors(this.host);
+			this.selectors = selectors;
+			const health = this.testSelectors();
+			const requiredKeys = new Set(
+				(SELECTOR_FIELD_META[this.host] || [])
+					.filter((meta) => meta.required)
+					.map((meta) => meta.key)
+			);
+			const missingRequired = health
+				.filter((item) => requiredKeys.has(item.key) && item.matchCount === 0)
+				.map((item) => item.key);
+			this.sendControlResponse(CommuteEvent.SelectorHealthCheckResponse, {
+				requestId,
+				ok: true,
+				healthy: missingRequired.length === 0,
+				missingRequired,
+				tabId: this.windowSession?.tabId,
+				host: this.host,
+				workspaceId: this.boundWorkspaceId,
+				health,
+			});
+		} catch (err) {
+			this.sendControlResponse(CommuteEvent.SelectorHealthCheckResponse, {
+				requestId,
+				ok: false,
+				healthy: false,
+				tabId: this.windowSession?.tabId,
+				host: this.host,
+				error: err instanceof Error ? err.message : 'Selector health check failed',
+			});
+		}
+	}
+
+	public setBoundWorkspaceId(workspaceId?: string) {
+		const normalized = typeof workspaceId === 'string' ? workspaceId.trim() : '';
+		this.boundWorkspaceId = normalized || undefined;
+	}
+
+	private handleWorkspaceBind(payload: { requestId?: string; workspaceId?: string; projectDir?: string } | undefined) {
+		const requestId = payload?.requestId;
+		const workspaceId = typeof payload?.workspaceId === 'string' ? payload.workspaceId.trim() : '';
+		const projectDir = typeof payload?.projectDir === 'string' ? payload.projectDir.trim() : '';
+		this.boundWorkspaceId = workspaceId || undefined;
+		if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+			try {
+				void chrome.runtime.sendMessage({
+					source: ConnectWindowEnum.UpdateSessionWorkspace,
+					payload: {
+						tabId: this.windowSession?.tabId,
+						workspaceId: this.boundWorkspaceId,
+						...(projectDir ? { projectDir } : {}),
+					},
+				}).catch(() => undefined);
+			} catch {
+				// ignore runtime messaging errors in non-extension contexts
+			}
+		}
+		this.sendControlResponse(CommuteEvent.WorkspaceBindResponse, {
+			requestId,
+			ok: true,
+			tabId: this.windowSession?.tabId,
+			host: this.host,
+			workspaceId: this.boundWorkspaceId,
+			...(projectDir ? { projectDir } : {}),
+		});
 	}
 
 	private async handleDomInspectRequest(payload: (DomInspectionOptions & { requestId?: string }) | undefined) {
@@ -470,6 +554,10 @@ export abstract class ContentAppAbstract {
 		// Override in provider subclasses to stop background watchers on disconnect.
 	}
 
+	protected getCurrentMessageUuid(): string | undefined {
+		return this.messageUuid;
+	}
+
 	public abortActiveTasks(): void {
 		this.taskQueue = [];
 		this.incomingStreams.clear();
@@ -479,6 +567,7 @@ export abstract class ContentAppAbstract {
 		this.lastText = '';
 		this.messageUuid = '';
 		this.wsConnected = false;
+		this.socket = null;
 		this.windowSession = null;
 		this.promptStreamWorker.destroy();
 		this.onDisconnected();
@@ -603,6 +692,9 @@ export abstract class ContentAppAbstract {
 		getTabSession().then((session) => {
 			if (session) {
 				this.windowSession = session;
+				if (typeof session.workspaceId === 'string' && session.workspaceId.trim()) {
+					this.boundWorkspaceId = session.workspaceId.trim();
+				}
 				log("Retrieved tab session:", this.windowSession);
 				this.onTabSessionReady(session);
 			} else {

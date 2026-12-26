@@ -100,6 +100,15 @@ export const DEFAULT_SELECTORS: Record<Host, ProviderSelectorMap> = {
             '[data-is-streaming="false"]',
         ],
         ignoreClasses: 'h3.sr-only, [data-testid="message-actions"], [data-testid="code-block-copy"], [data-chrome], .truncate.font-base [data-cds="Collapsible"]',
+        newChatButton: [
+            'a[href="/new"]',
+            'button[aria-label*="New chat" i]',
+            'a[aria-label*="New chat" i]',
+        ],
+        contextLimitBanner: [
+            'div[role="alert"]',
+            '[data-testid="chat-limit-banner"]',
+        ],
     },
     [Host.Gemini]: {
         response: [
@@ -129,7 +138,13 @@ export const DEFAULT_SELECTORS: Record<Host, ProviderSelectorMap> = {
             'button.stop-button',
             'button:has([data-mat-icon-name="stop"])',
         ],
-        ignoreClasses: '.bg-token-sidebar-surface-primary > :first-child, .select-none.py-1, .code-block-decoration',
+        completeIndicators: [
+            'message-actions',
+            'button[aria-label*="Copy" i]',
+            'button[data-test-id="copy-button"]',
+            'button[aria-label*="Good response" i]',
+        ],
+        ignoreClasses: '.bg-token-sidebar-surface-primary > :first-child, .select-none.py-1, .code-block-decoration, .code-block-header, button[aria-label*="Copy code" i]',
         agentBlockImage: 'model-response img, .agent-turn:nth-last-child(1) img',
     },
     [Host.PerplexityAI]: {

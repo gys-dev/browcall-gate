@@ -14,6 +14,7 @@ interface ContextStatusInfo {
     switchMode?: string;
     summaryIntervalTurns?: number;
     turnsSinceLastSummary?: number;
+    nextSummarySlot?: 'project_info' | 'current_task';
     historyCount?: number;
     rotationCount?: number;
 }
@@ -53,7 +54,11 @@ export const Disconnect: React.FC<DisconnectProps> = ({
                 payload: { tabId: session.tabId },
             });
             if (res?.ok) {
-                setActionMsg("Saved summary to History.");
+                setActionMsg(
+                    res.slot === "project_info"
+                        ? "Saved Project Info."
+                        : "Updated Current Task."
+                );
                 await refreshStatus();
             } else {
                 setActionMsg(res?.error || "Failed to summarize");
@@ -98,9 +103,27 @@ export const Disconnect: React.FC<DisconnectProps> = ({
                         Live Session
                     </span>
                 </div>
-                <span className="text-[9px] font-mono text-emerald-400 bg-emerald-950/60 border border-emerald-800/50 px-1.5 py-0.5 rounded">
-                    ACTIVE
-                </span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                    <span
+                        title={
+                            session.workspaceId
+                                ? session.projectDir
+                                    ? `Workspace: ${session.workspaceId}\nPath: ${session.projectDir}`
+                                    : `Sticky workspace: ${session.workspaceId}`
+                                : "Waiting for workspace auto-assignment"
+                        }
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border truncate max-w-[140px] ${
+                            session.workspaceId
+                                ? "text-cyan-300 bg-cyan-950/60 border-cyan-700/50"
+                                : "text-amber-300 bg-amber-950/50 border-amber-700/50"
+                        }`}
+                    >
+                        {session.workspaceId ? `WS: ${session.workspaceId}` : "WS: AUTO"}
+                    </span>
+                    <span className="text-[9px] font-mono text-emerald-400 bg-emerald-950/60 border border-emerald-800/50 px-1.5 py-0.5 rounded">
+                        ACTIVE
+                    </span>
+                </div>
             </div>
 
             <div className="grid grid-cols-3 gap-2">
@@ -130,7 +153,7 @@ export const Disconnect: React.FC<DisconnectProps> = ({
                 <div className="mt-2.5 bg-slate-950/80 border border-slate-800/80 rounded p-2 flex flex-col gap-1.5">
                     <div className="flex items-center justify-between text-[10px] font-mono">
                         <span className="text-slate-400">
-                            Loop: {contextStatus?.turnsSinceLastSummary ?? 0}/{contextStatus?.summaryIntervalTurns ?? 5} turns
+                            Loop: {contextStatus?.turnsSinceLastSummary ?? 0}/{contextStatus?.summaryIntervalTurns ?? 3} · {contextStatus?.nextSummarySlot === "project_info" ? "Proj" : "Task"}
                         </span>
                         <span className="text-slate-300">
                             {contextStatus?.historyCount ?? 0} saved · {contextStatus?.rotationCount ?? 0}x sw
