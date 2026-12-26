@@ -2,20 +2,22 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
+import { buildFolderContext, confirmProjectDir } from './folder-context';
 
-interface GatewayBridgeInfo {
+export interface GatewayBridgeInfo {
   connectionId?: string;
   bridgeId?: string;
   workspaceId?: string;
   projectDir?: string;
   projectContext?: string;
   clientName?: string;
-  tools?: Array<{ name: string; description?: string }>;
+  tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
 }
 
-interface GatewayBridgesResponse {
+export interface GatewayBridgesResponse {
   count?: number;
   bridges?: GatewayBridgeInfo[];
+  aggregatedTools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
 }
 
 interface DesktopBridgeProfile {
@@ -27,7 +29,7 @@ interface DesktopBridgeProfile {
   enabled?: boolean;
 }
 
-const DEFAULT_MAX_CONTEXT_CHARS = 3000;
+const DEFAULT_MAX_CONTEXT_CHARS = 2500;
 const GATEWAY_TIMEOUT_MS = 700;
 
 function fetchJson<T>(url: string, timeoutMs = GATEWAY_TIMEOUT_MS): Promise<T | null> {
@@ -88,7 +90,7 @@ function readLocalProjectDocs(projectDir: string, maxChars = 1500): string {
   return chunks.join('\n\n');
 }
 
-function readDesktopConfigBridges(): GatewayBridgeInfo[] {
+export function readDesktopConfigBridges(): GatewayBridgeInfo[] {
   try {
     const configPath = path.join(os.homedir(), '.browcall', 'desktop-config.json');
     if (!fs.existsSync(configPath)) return [];
@@ -135,35 +137,76 @@ function formatBridgeSection(bridge: GatewayBridgeInfo): string {
   return lines.join('\n');
 }
 
+export function getGatewayHttpBaseUrl(): string {
+  return (
+    process.env.GATEWAY_HTTP_URL ||
+    `http://localhost:${process.env.GATEWAY_HTTP_PORT || 8767}`
+  ).replace(/\/+$/, '');
+}
+
+export async function fetchGatewayBridges(workspaceId?: string): Promise<GatewayBridgesResponse | null> {
+  const baseUrl = getGatewayHttpBaseUrl();
+  const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
+  return fetchJson<GatewayBridgesResponse>(`${baseUrl}/bridges${query}`);
+}
+
 /**
  * Fetches active bridge/workspace metadata from mcp-gateway (falling back to
  * ~/.browcall/desktop-config.json) and formats a concise project context block
  * for the browser tab's first API turn.
  */
 export async function buildActiveProjectContext(
-  maxChars = DEFAULT_MAX_CONTEXT_CHARS
+  maxChars = DEFAULT_MAX_CONTEXT_CHARS,
+  workspaceId?: string,
+  excludeWorkspaceIds?: string[],
+  confirmedProjectDir?: string
 ): Promise<string> {
-  const gatewayUrl =
-    process.env.GATEWAY_HTTP_URL ||
-    `http://localhost:${process.env.GATEWAY_HTTP_PORT || 8767}`;
-
-  const gatewayData = await fetchJson<GatewayBridgesResponse>(
-    `${gatewayUrl.replace(/\/+$/, '')}/bridges`
-  );
+  const gatewayData = await fetchGatewayBridges(workspaceId);
 
   let bridges: GatewayBridgeInfo[] = Array.isArray(gatewayData?.bridges)
     ? gatewayData.bridges
     : [];
 
-  if (bridges.length === 0) {
-    bridges = readDesktopConfigBridges();
+  if (workspaceId) {
+    bridges = bridges.filter((b) => b.workspaceId === workspaceId);
+  } else if (excludeWorkspaceIds && excludeWorkspaceIds.length > 0) {
+    const excluded = new Set(excludeWorkspaceIds);
+    bridges = bridges.filter((b) => !b.workspaceId || !excluded.has(b.workspaceId));
   }
 
   if (bridges.length === 0) {
-    return '';
+    const configBridges = readDesktopConfigBridges();
+    if (workspaceId) {
+      bridges = configBridges.filter((b) => b.workspaceId === workspaceId);
+    } else if (excludeWorkspaceIds && excludeWorkspaceIds.length > 0) {
+      const excluded = new Set(excludeWorkspaceIds);
+      bridges = configBridges.filter((b) => !b.workspaceId || !excluded.has(b.workspaceId));
+    } else {
+      bridges = configBridges;
+    }
   }
 
-  const header = '[Project Context — Active Local Bridges]';
+  if (bridges.length === 0) {
+    const validDir = confirmProjectDir(confirmedProjectDir);
+    if (!validDir) {
+      return '';
+    }
+    const label = workspaceId || path.basename(validDir);
+    const header = `[Project Context — Workspace: ${label}]`;
+    const budget = Math.max(200, maxChars - header.length - validDir.length - 64);
+    const folderNotes = buildFolderContext(validDir, budget);
+    const lines = [
+      header,
+      `- Workspace: ${label}`,
+      `  Project Directory: ${validDir}`,
+      ...(folderNotes ? [`  Project Notes:\n${folderNotes}`] : []),
+    ];
+    return lines.join('\n');
+  }
+
+  const header = workspaceId
+    ? `[Project Context — Workspace: ${workspaceId}]`
+    : '[Project Context — Active Local Bridges]';
   const sections = [header];
   let totalLen = header.length;
 

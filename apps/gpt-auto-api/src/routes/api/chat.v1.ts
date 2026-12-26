@@ -1,12 +1,17 @@
 import { Router, Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { CommuteEvent } from 'interfaces';
-import { getWebsocketServerInstance } from '../../services/websocket';
+import { getWebsocketServerInstance, TabTargetFilter } from '../../services/websocket';
 import { setupSSEResponse, writeSSEData, endSSEResponse, startSSEKeepAlive } from '../../utils/sse';
 import { validateChatCompletions } from '../../middlewares/validation';
 import { sseRouter } from './sse.v1';
+import {
+  stripAgentInitSystemPrompt,
+  stripClaudeAgentInitContext,
+} from '../../services/context-compactor';
+import { resolveWorkspaceTarget } from '../../services/workspace-resolver';
 
-const chatRouter = Router();
+const chatRouter = Router({ mergeParams: true });
 
 // Mount /v1/chat/sse under chatRouter
 chatRouter.use('/sse', sseRouter);
@@ -40,7 +45,7 @@ chatRouter.post('/completions', validateChatCompletions, async (req: Request, re
     setupSSEResponse(res);
   }
 
-  const processedMessages = messages.map((msg) => {
+  const extractMessageText = (msg: Message): string => {
     if (Array.isArray(msg.content)) {
       const text =
         (msg.content.find((i) => i.type === 'text') as MessageContentText | undefined)?.text ?? '';
@@ -50,13 +55,74 @@ chatRouter.post('/completions', validateChatCompletions, async (req: Request, re
       return image ? `${text}\n[Image: ${image}]` : text;
     }
     return typeof msg.content === 'string' ? msg.content : '';
-  });
+  };
 
-  let requestPayload = processedMessages.join('\n\n');
+  const systemMessages = messages.filter((m) => m.role === 'system' || m.role === 'developer');
+  const nonSystemMessages = messages.filter((m) => m.role !== 'system' && m.role !== 'developer');
+  const rawSystemTexts = systemMessages.map(extractMessageText);
+  const rawNonSystemTexts = nonSystemMessages.map(extractMessageText);
+
+  const workspaceResolution = await resolveWorkspaceTarget({
+    req,
+    texts: [...rawSystemTexts, ...rawNonSystemTexts],
+  });
+  const targetFilter: TabTargetFilter | undefined = workspaceResolution.workspaceId
+    ? {
+        workspaceId: workspaceResolution.workspaceId,
+        ...(workspaceResolution.projectDir ? { projectDir: workspaceResolution.projectDir } : {}),
+        autoBindUnbound: true,
+      }
+    : undefined;
+  if (workspaceResolution.workspaceId) {
+    console.log(
+      `[Chat API] Resolved workspace='${workspaceResolution.workspaceId}' source=${workspaceResolution.source}${
+        workspaceResolution.detectedCwd ? ` cwd=${workspaceResolution.detectedCwd}` : ''
+      }${workspaceResolution.projectDir ? ` confirmed=${workspaceResolution.projectDir}` : ''}`
+    );
+  }
+
+  const wsServer = getWebsocketServerInstance();
+  const alreadyInitialized = wsServer.isConnectionInitialized(
+    workspaceResolution.workspaceId ? { workspaceId: workspaceResolution.workspaceId } : undefined
+  );
+
+  const systemText = rawSystemTexts
+    .map((text) => stripAgentInitSystemPrompt(text))
+    .filter(Boolean)
+    .join('\n\n');
+
+  let requestPayload: string;
+  if (alreadyInitialized && nonSystemMessages.length > 1) {
+    let lastAssistantIdx = -1;
+    for (let i = nonSystemMessages.length - 1; i >= 0; i--) {
+      if (nonSystemMessages[i].role === 'assistant') {
+        lastAssistantIdx = i;
+        break;
+      }
+    }
+    const deltaMessages =
+      lastAssistantIdx >= 0 && lastAssistantIdx < nonSystemMessages.length - 1
+        ? nonSystemMessages.slice(lastAssistantIdx + 1)
+        : [nonSystemMessages[nonSystemMessages.length - 1]];
+    requestPayload = deltaMessages
+      .map((msg) => stripClaudeAgentInitContext(extractMessageText(msg)))
+      .filter(Boolean)
+      .join('\n\n');
+  } else {
+    requestPayload = rawNonSystemTexts
+      .map((text) => stripClaudeAgentInitContext(text))
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
   const MAX_PAYLOAD_LEN = 50_000;
   if (requestPayload.length > MAX_PAYLOAD_LEN) {
     requestPayload = requestPayload.slice(-MAX_PAYLOAD_LEN);
   }
+
+  const initialUserText = nonSystemMessages[0]
+    ? stripClaudeAgentInitContext(extractMessageText(nonSystemMessages[0]))
+    : '';
 
   const uuid = randomUUID();
   const socketPayload = {
@@ -64,11 +130,18 @@ chatRouter.post('/completions', validateChatCompletions, async (req: Request, re
     data: {
       uuid,
       text: requestPayload,
+      ...(systemText || initialUserText
+        ? {
+            initialContext: {
+              system: systemText,
+              initialUser: initialUserText,
+            },
+          }
+        : {}),
       outputFormat,
     },
   };
 
-  const wsServer = getWebsocketServerInstance();
   let responseFinished = false;
   let prevTextLen = 0;
   const stopKeepAlive = stream ? startSSEKeepAlive(res) : null;
@@ -199,7 +272,7 @@ chatRouter.post('/completions', validateChatCompletions, async (req: Request, re
         }
       }
     }
-  });
+  }, targetFilter);
 });
 
 export { chatRouter };

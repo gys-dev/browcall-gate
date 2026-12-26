@@ -26,6 +26,10 @@ Claude Code CLI uses the Anthropic Messages API (`POST /v1/messages`) to interac
    export ANTHROPIC_BASE_URL="http://localhost:8766"
    export ANTHROPIC_API_KEY=""
    ```
+   > **Automatic Workspace Selection (Hybrid):** `gpt-auto-api` resolves the target workspace automatically in priority order:
+   > 1. Explicit override via `/w/<workspaceId>/v1/messages` (e.g. `ANTHROPIC_BASE_URL="http://localhost:8766/w/my_project"` in `.claude/settings.local.json`), `x-workspace-id` header, or `?workspaceId=` query param.
+   > 2. Working directory (`Primary working directory:` / `CLAUDE.md` path) extracted from Claude Code's init context before stripping, matched against active bridges' `projectDir` (or normalized to a folder slug).
+   > 3. If no tab is bound to that workspace yet, an unused/unbound browser tab is automatically bound on the first turn without disturbing tabs bound to other workspaces.
 
 3. **Run Claude Code CLI**:
    ```bash

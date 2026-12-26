@@ -325,4 +325,458 @@ describe('WebSocketServer context reset & tab switch handoff', () => {
 
     worker.ws.close();
   });
+
+  it('cancels parked handoffs and clears turns/lastSystemPrompt on freshSession Register', async () => {
+    const oldTab = await connectClient(port, { tabId: 601, host: 'chatgpt.com' });
+
+    const stoppedMessages: string[] = [];
+    oldTab.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === CommuteEvent.Chat && msg.data.uuid === 'done-1') {
+        oldTab.ws.send(JSON.stringify({ type: 'stop', data: { uuid: 'done-1', text: 'Old session reply' } }));
+      }
+    });
+
+    await new Promise<void>((resolve) => {
+      server.sendRequest(
+        {
+          type: CommuteEvent.Chat,
+          data: {
+            uuid: 'done-1',
+            text: 'Old session prompt',
+            initialContext: { system: 'Old system prompt', initialUser: 'Old session prompt' },
+            outputFormat: 'plain',
+          },
+        },
+        (type) => {
+          if (type === 'stop') resolve();
+        }
+      );
+    });
+
+    // Queue a second request and park it via TabSwitchPrepare
+    const parkedResultPromise = new Promise<string>((resolve) => {
+      server.sendRequest(
+        { type: CommuteEvent.Chat, data: { uuid: 'parked-1', text: 'Stale parked task', outputFormat: 'plain' } },
+        (type, resp) => {
+          if (type === 'stop') {
+            stoppedMessages.push(resp);
+            resolve(resp);
+          }
+        }
+      );
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+    await sendRpc(oldTab.ws, CommuteEvent.TabSwitchPrepare, CommuteEvent.TabSwitchPrepareResponse, {
+      switchId: 'sw-stale',
+    });
+
+    // Reconnect on the same tabId as a fresh session (no switchId, freshSession: true)
+    const freshTab = await connectClient(port, {
+      tabId: 601,
+      host: 'chatgpt.com',
+      freshSession: true,
+    });
+
+    const parkedReason = await parkedResultPromise;
+    expect(parkedReason).toContain('session restarted');
+    expect(stoppedMessages).toHaveLength(1);
+
+    const compactRes = await sendRpc(
+      freshTab.ws,
+      CommuteEvent.ContextCompactRequest,
+      CommuteEvent.ContextCompactResponse,
+      {}
+    );
+    expect(compactRes.compactSummary).toBe('');
+    expect(compactRes.systemPrompt).toBeUndefined();
+
+    const summary = server.getConnectionsSummary();
+    expect(summary).toHaveLength(1);
+    expect(summary[0]).toMatchObject({
+      tabId: 601,
+      queuedCount: 0,
+      inFlightCount: 0,
+      turnCount: 0,
+      contextInitialized: false,
+    });
+
+    freshTab.ws.close();
+  });
+
+  it('clears queue and cancels handoffs when ContextReset includes clearQueue and cancelHandoffs', async () => {
+    const worker = await connectClient(port, { tabId: 701, host: 'chatgpt.com' });
+
+    const stopped: string[] = [];
+    const req1 = new Promise<string>((resolve) => {
+      server.sendRequest(
+        { type: CommuteEvent.Chat, data: { uuid: 'q-1', text: 'In-flight task', outputFormat: 'plain' } },
+        (type, resp) => {
+          if (type === 'stop') {
+            stopped.push(resp);
+            resolve(resp);
+          }
+        }
+      );
+    });
+    const req2 = new Promise<string>((resolve) => {
+      server.sendRequest(
+        { type: CommuteEvent.Chat, data: { uuid: 'q-2', text: 'Queued task', outputFormat: 'plain' } },
+        (type, resp) => {
+          if (type === 'stop') {
+            stopped.push(resp);
+            resolve(resp);
+          }
+        }
+      );
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+
+    await sendRpc(worker.ws, CommuteEvent.ContextReset, CommuteEvent.ContextResetResponse, {
+      clearQueue: true,
+      cancelHandoffs: true,
+      compactSummary: '',
+      contextReloaded: false,
+    });
+
+    const [r1, r2] = await Promise.all([req1, req2]);
+    expect(r1).toContain('queue cleared');
+    expect(r2).toContain('queue cleared');
+    expect(stopped).toHaveLength(2);
+
+    worker.ws.close();
+  });
+
+  it('emits toolContract only once across initial and subsequent single-message tool requests', async () => {
+    const worker = await connectClient(port, { tabId: 801, host: 'chatgpt.com' });
+    const receivedTexts: string[] = [];
+
+    worker.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === CommuteEvent.Chat) {
+        receivedTexts.push(msg.data.text);
+        worker.ws.send(JSON.stringify({ type: 'stop', data: { uuid: msg.data.uuid, text: 'OK' } }));
+      }
+    });
+
+    const toolContract = '[Browcall Tool Protocol]\nYou have access to tools:\n- read_file';
+
+    const sendToolTurn = (uuid: string, text: string, withContract = true) =>
+      new Promise<string>((resolve) => {
+        server.sendRequest(
+          {
+            type: CommuteEvent.Chat,
+            data: {
+              uuid,
+              text,
+              ...(withContract
+                ? {
+                    initialContext: { system: toolContract, initialUser: '' },
+                    injectToolContractIfMissing: true,
+                  }
+                : {}),
+              outputFormat: 'markdown',
+            },
+          },
+          (type, resp) => {
+            if (type === 'stop') resolve(resp);
+          }
+        );
+      });
+
+    // Two concurrent/sequential init requests with the same toolContract
+    await Promise.all([
+      sendToolTurn('init-1', 'First init prompt'),
+      sendToolTurn('init-2', 'Second single-turn prompt'),
+    ]);
+
+    expect(receivedTexts).toHaveLength(2);
+    expect(receivedTexts[0]).toContain(toolContract);
+    expect(receivedTexts[0]).toContain('First init prompt');
+    expect(receivedTexts[1]).toBe('Second single-turn prompt');
+
+    // Blank reset clears lastToolContract; if a non-tool turn initializes first,
+    // the next tool turn injects toolContract once, and subsequent turns skip it.
+    await sendRpc(worker.ws, CommuteEvent.ContextReset, CommuteEvent.ContextResetResponse, {
+      compactSummary: '',
+      contextReloaded: false,
+    });
+
+    await sendToolTurn('plain-1', 'Warmup without tools', false);
+    await sendToolTurn('tool-after-plain', 'Prompt with tools', true);
+    await sendToolTurn('tool-repeat', 'Next prompt with same tools', true);
+
+    expect(receivedTexts[2]).toBe('Warmup without tools');
+    expect(receivedTexts[3]).toContain(toolContract);
+    expect(receivedTexts[3]).toContain('Prompt with tools');
+    expect(receivedTexts[4]).toBe('Next prompt with same tools');
+
+    worker.ws.close();
+  });
+
+  it('auto-binds a fresh unbound tab on first workspace request and isolates it from other workspaces', async () => {
+    const freshTab = await connectClient(port, { tabId: 901, host: 'chatgpt.com' });
+    const receivedUuids: string[] = [];
+
+    freshTab.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === CommuteEvent.WorkspaceBind) {
+        freshTab.ws.send(
+          JSON.stringify({
+            type: CommuteEvent.WorkspaceBindResponse,
+            data: { requestId: msg.data.requestId, ok: true, workspaceId: msg.data.workspaceId },
+          })
+        );
+      } else if (msg.type === CommuteEvent.Chat) {
+        receivedUuids.push(msg.data.uuid);
+        freshTab.ws.send(JSON.stringify({ type: 'stop', data: { uuid: msg.data.uuid, text: 'Bound OK' } }));
+      }
+    });
+
+    const firstReply = await new Promise<string>((resolve) => {
+      server.sendRequest(
+        { type: CommuteEvent.Chat, data: { uuid: 'ws-a-1', text: 'First ws_a turn', outputFormat: 'plain' } },
+        (type, resp) => {
+          if (type === 'stop') resolve(resp);
+        },
+        { workspaceId: 'ws_a', autoBindUnbound: true }
+      );
+    });
+
+    expect(firstReply).toBe('Bound OK');
+    expect(receivedUuids).toEqual(['ws-a-1']);
+    expect(server.getConnectedTabs()[0].workspaceId).toBe('ws_a');
+
+    // A request for a different workspace must NOT steal the tab now bound to ws_a
+    const otherWorkspaceReply = await new Promise<string>((resolve) => {
+      server.sendRequest(
+        { type: CommuteEvent.Chat, data: { uuid: 'ws-b-1', text: 'Should fail', outputFormat: 'plain' } },
+        (type, resp) => {
+          if (type === 'stop') resolve(resp);
+        },
+        { workspaceId: 'ws_b', autoBindUnbound: true }
+      );
+    });
+
+    expect(otherWorkspaceReply).toContain("no browser tab bound to workspace 'ws_b'");
+    expect(receivedUuids).toEqual(['ws-a-1']);
+
+    freshTab.ws.close();
+  });
+
+  it('auto-assigns sole unclaimed workspace on Register, isolates projectContext, and protects sticky tabs from unidentified requests', async () => {
+    await server.close();
+    server = new WebSocketServer({
+      port: 0,
+      compactTargetChars: 1200,
+      availableWorkspacesProvider: async () => ['ws_alpha', 'ws_beta'],
+      projectContextProvider: async (workspaceId, excludeWorkspaceIds) =>
+        workspaceId
+          ? `[Project Context — Workspace: ${workspaceId}]`
+          : `[Excluded: ${(excludeWorkspaceIds || []).join(',')}]`,
+    });
+    port = server.getListeningPort();
+
+    // Tab 1 connects with 2 unclaimed workspaces -> stays pending until first ws_alpha request
+    const tab1 = await connectClient(port, { tabId: 1001, host: 'chatgpt.com' });
+    const tab1Register = tab1.messages.find((m) => m.type === CommuteEvent.RegisterResponse);
+    expect(tab1Register?.data?.workspaceId).toBeUndefined();
+
+    const tab1Seen: string[] = [];
+    tab1.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === CommuteEvent.WorkspaceBind) {
+        tab1.ws.send(
+          JSON.stringify({
+            type: CommuteEvent.WorkspaceBindResponse,
+            data: { requestId: msg.data.requestId, ok: true, workspaceId: msg.data.workspaceId },
+          })
+        );
+      } else if (msg.type === CommuteEvent.Chat) {
+        tab1Seen.push(msg.data.text);
+        tab1.ws.send(JSON.stringify({ type: 'stop', data: { uuid: msg.data.uuid, text: 'Tab1 OK' } }));
+      }
+    });
+
+    await new Promise<void>((resolve) => {
+      server.sendRequest(
+        { type: CommuteEvent.Chat, data: { uuid: 'alpha-1', text: 'Work in alpha', outputFormat: 'plain' } },
+        (type) => {
+          if (type === 'stop') resolve();
+        },
+        { workspaceId: 'ws_alpha', autoBindUnbound: true }
+      );
+    });
+    expect(tab1Seen[0]).toContain('[Project Context — Workspace: ws_alpha]');
+
+    // Tab 2 connects -> ws_beta is now the sole unclaimed workspace -> auto-assigned on Register!
+    const tab2 = await connectClient(port, { tabId: 1002, host: 'chatgpt.com' });
+    const tab2Register = tab2.messages.find((m) => m.type === CommuteEvent.RegisterResponse);
+    expect(tab2Register?.data?.workspaceId).toBe('ws_beta');
+
+    const tab2Seen: string[] = [];
+    tab2.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === CommuteEvent.Chat) {
+        tab2Seen.push(msg.data.text);
+        tab2.ws.send(JSON.stringify({ type: 'stop', data: { uuid: msg.data.uuid, text: 'Tab2 OK' } }));
+      }
+    });
+
+    await new Promise<void>((resolve) => {
+      server.sendRequest(
+        { type: CommuteEvent.Chat, data: { uuid: 'beta-1', text: 'Work in beta', outputFormat: 'plain' } },
+        (type) => {
+          if (type === 'stop') resolve();
+        },
+        { workspaceId: 'ws_beta', autoBindUnbound: true }
+      );
+    });
+    expect(tab2Seen[0]).toContain('[Project Context — Workspace: ws_beta]');
+    expect(tab2Seen[0]).not.toContain('ws_alpha');
+
+    // Tab 3 connects as unbound -> unidentified request must route to Tab 3, NOT sticky Tab 1 or Tab 2
+    // Wait: both ws_alpha and ws_beta are claimed, so unclaimed is empty -> Tab 3 stays unbound
+    const tab3 = await connectClient(port, { tabId: 1003, host: 'chatgpt.com' });
+    const tab3Seen: string[] = [];
+    tab3.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === CommuteEvent.Chat) {
+        tab3Seen.push(msg.data.text);
+        tab3.ws.send(JSON.stringify({ type: 'stop', data: { uuid: msg.data.uuid, text: 'Tab3 OK' } }));
+      }
+    });
+
+    await new Promise<void>((resolve) => {
+      server.sendRequest(
+        { type: CommuteEvent.Chat, data: { uuid: 'unbound-1', text: 'Ad-hoc prompt', outputFormat: 'plain' } },
+        (type) => {
+          if (type === 'stop') resolve();
+        }
+      );
+    });
+    expect(tab3Seen).toHaveLength(1);
+    expect(tab3Seen[0]).toContain('[Excluded: ws_alpha,ws_beta]');
+    expect(tab1Seen).toHaveLength(1);
+    expect(tab2Seen).toHaveLength(1);
+
+    // User disconnect ContextReset with clearWorkspace clears Tab 1's workspace binding
+    await sendRpc(tab1.ws, CommuteEvent.ContextReset, CommuteEvent.ContextResetResponse, {
+      clearQueue: true,
+      cancelHandoffs: true,
+      clearWorkspace: true,
+      compactSummary: '',
+      contextReloaded: false,
+    });
+    const tab1Info = server.getConnectedTabs().find((t) => t.tabId === 1001);
+    expect(tab1Info?.workspaceId).toBeUndefined();
+
+    tab1.ws.close();
+    tab2.ws.close();
+    tab3.ws.close();
+  });
+
+  it('auto-binds an idle initialized unbound tab, sends WorkspaceBind with projectDir, and injects confirmed folder context', async () => {
+    await server.close();
+    const contextCalls: Array<{ workspaceId?: string; projectDir?: string }> = [];
+    server = new WebSocketServer({
+      port: 0,
+      projectContextProvider: async (workspaceId, _excluded, projectDir) => {
+        contextCalls.push({ workspaceId, projectDir });
+        return projectDir
+          ? `[Folder Context: ${workspaceId} @ ${projectDir}]`
+          : workspaceId
+            ? `[Workspace Context: ${workspaceId}]`
+            : '';
+      },
+    });
+    port = server.getListeningPort();
+
+    const tab = await connectClient(port, { tabId: 1101, host: 'chatgpt.com' });
+    const events: string[] = [];
+    const seenTexts: string[] = [];
+    let boundPayload: any;
+
+    tab.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === CommuteEvent.WorkspaceBind) {
+        events.push('bind');
+        boundPayload = msg.data;
+        tab.ws.send(
+          JSON.stringify({
+            type: CommuteEvent.WorkspaceBindResponse,
+            data: {
+              requestId: msg.data.requestId,
+              ok: true,
+              workspaceId: msg.data.workspaceId,
+              projectDir: msg.data.projectDir,
+            },
+          })
+        );
+      } else if (msg.type === CommuteEvent.Chat) {
+        events.push(`chat:${msg.data.uuid}`);
+        seenTexts.push(msg.data.text);
+        tab.ws.send(JSON.stringify({ type: 'stop', data: { uuid: msg.data.uuid, text: 'OK' } }));
+      }
+    });
+
+    // First: unidentified request initializes the unbound tab
+    await new Promise<void>((resolve) => {
+      server.sendRequest(
+        { type: CommuteEvent.Chat, data: { uuid: 'init-1', text: 'Warmup', outputFormat: 'plain' } },
+        (type) => {
+          if (type === 'stop') resolve();
+        }
+      );
+    });
+    expect(server.getConnectedTabs()[0].contextInitialized).toBe(true);
+
+    // Second: workspace request with confirmed projectDir binds that idle unbound tab, resets context, and awaits WorkspaceBind ack
+    await new Promise<void>((resolve) => {
+      server.sendRequest(
+        { type: CommuteEvent.Chat, data: { uuid: 'ws-1', text: 'Explain routes', outputFormat: 'plain' } },
+        (type) => {
+          if (type === 'stop') resolve();
+        },
+        {
+          workspaceId: 'mighty_note_backend',
+          projectDir: '/tmp/mighty-note-backend',
+          autoBindUnbound: true,
+        }
+      );
+    });
+
+    expect(boundPayload).toMatchObject({
+      workspaceId: 'mighty_note_backend',
+      projectDir: '/tmp/mighty-note-backend',
+    });
+    expect(events.indexOf('bind')).toBeLessThan(events.indexOf('chat:ws-1'));
+    expect(seenTexts[1]).toContain('[Folder Context: mighty_note_backend @ /tmp/mighty-note-backend]');
+    expect(server.getConnectedTabs()[0].workspaceId).toBe('mighty_note_backend');
+    expect(server.getConnectedTabs()[0].projectDir).toBe('/tmp/mighty-note-backend');
+    expect(contextCalls[contextCalls.length - 1]).toEqual({
+      workspaceId: 'mighty_note_backend',
+      projectDir: '/tmp/mighty-note-backend',
+    });
+
+    // Third: request for a different workspace must NOT steal the bound tab
+    let otherError = '';
+    await new Promise<void>((resolve) => {
+      server.sendRequest(
+        { type: CommuteEvent.Chat, data: { uuid: 'other-1', text: 'Other ws', outputFormat: 'plain' } },
+        (type, text) => {
+          if (type === 'stop') {
+            otherError = text;
+            resolve();
+          }
+        },
+        { workspaceId: 'other_project', autoBindUnbound: true }
+      );
+    });
+    expect(otherError).toContain("no browser tab bound to workspace 'other_project'");
+
+    tab.ws.close();
+  });
 });

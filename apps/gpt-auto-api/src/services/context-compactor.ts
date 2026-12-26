@@ -11,6 +11,48 @@ export interface CompactTranscriptOptions {
 
 const DEFAULT_TARGET_CHARS = 2500;
 const TRUNCATE_SUFFIX = '\n...[truncated]';
+const AGENT_INIT_SYSTEM_PATTERNS: RegExp[] = [
+  /you are claude code,?\s+anthropic['’]?s official cli for claude/i,
+];
+const SYSTEM_REMINDER_BLOCK_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
+const ANTHROPIC_BILLING_HEADER_RE = /^x-anthropic-billing-header:[^\r\n]*\r?\n?/gim;
+
+/**
+ * Strips Claude Code agent init/setup context blocks (such as `<system-reminder>`
+ * skill listings, `# claudeMd` injections, tool-call reminders, and billing headers)
+ * from user or transcript text while leaving actual user prompts intact.
+ */
+export function stripClaudeAgentInitContext(rawText: string): string {
+  const text = (rawText || '').trim();
+  if (!text) return '';
+
+  const stripped = text
+    .replace(SYSTEM_REMINDER_BLOCK_RE, '')
+    .replace(ANTHROPIC_BILLING_HEADER_RE, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return stripped;
+}
+
+/**
+ * Strips external coding-agent CLI init prompts (e.g. Claude Code's built-in
+ * system prompt) so they are not injected into browser chat windows, while
+ * preserving Browcall's own `[Browcall Tool Protocol]` / `[Browcall Agent Harness]` sections.
+ */
+export function stripAgentInitSystemPrompt(rawSystem: string): string {
+  const trimmed = stripClaudeAgentInitContext(rawSystem);
+  if (!trimmed) return '';
+  if (!AGENT_INIT_SYSTEM_PATTERNS.some((re) => re.test(trimmed))) {
+    return trimmed;
+  }
+
+  const markerIdx = trimmed.search(/\[Browcall (?:Tool Protocol|Agent Harness)\]/i);
+  if (markerIdx >= 0) {
+    return trimmed.slice(markerIdx).trim();
+  }
+  return '';
+}
 
 /**
  * Truncates text cleanly with an ellipsis indicator when over maxChars.
@@ -47,11 +89,15 @@ export function buildTranscriptCompact(
   const targetChars = Math.max(800, options.targetChars ?? DEFAULT_TARGET_CHARS);
   const previousCompact = (options.previousCompact || '').trim();
 
-  const nonSystemTurns = turns.filter((t) => t.role !== 'system' && t.text.trim().length > 0);
+  const nonSystemTurns = turns
+    .filter((t) => t.role !== 'system')
+    .map((t) => ({ ...t, text: stripClaudeAgentInitContext(t.text) }))
+    .filter((t) => t.text.length > 0);
+  const sanitizedDomTurns = domTurns
+    .map((t) => ({ ...t, text: stripClaudeAgentInitContext(t.text) }))
+    .filter((t) => t.text.length > 0);
   const effectiveTurns =
-    nonSystemTurns.length > 0
-      ? nonSystemTurns
-      : domTurns.filter((t) => t.text.trim().length > 0);
+    nonSystemTurns.length > 0 ? nonSystemTurns : sanitizedDomTurns;
 
   if (!previousCompact && effectiveTurns.length === 0) {
     return '';

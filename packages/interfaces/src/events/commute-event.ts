@@ -20,4 +20,9 @@ export enum CommuteEvent {
     ContextResetResponse = 'context_reset_response',
     TabSwitchPrepare = 'tab_switch_prepare',
     TabSwitchPrepareResponse = 'tab_switch_prepare_response',
+
+    SelectorHealthCheck = 'selector_health_check',
+    SelectorHealthCheckResponse = 'selector_health_check_response',
+    WorkspaceBind = 'workspace_bind',
+    WorkspaceBindResponse = 'workspace_bind_response',
 }

@@ -1,12 +1,14 @@
 import WebSocket, { WebSocketServer as WSServer } from 'ws';
 import { randomUUID } from 'crypto';
-import { CommuteEvent, WSPayload } from 'interfaces';
+import { CommuteEvent, WSPayload, WorkspaceWorkingMemory } from 'interfaces';
 import {
   buildTranscriptCompact,
   ConversationTurn,
+  stripAgentInitSystemPrompt,
   truncateText,
 } from './context-compactor';
 import { buildActiveProjectContext } from './project-context';
+import { loadKnownBridges } from './workspace-resolver';
 
 interface WSRequest {
   uuid: string;
@@ -15,6 +17,7 @@ interface WSRequest {
     system: string;
     initialUser: string;
   };
+  injectToolContractIfMissing?: boolean;
   outputFormat: string;
 }
 
@@ -32,7 +35,8 @@ const NEXT_DISPATCH_DELAY_MS = 300;
 const HANDOFF_TTL_MS = 60_000;
 const MAX_STORED_TURNS = 80;
 const MAX_STORED_TURN_CHARS = 12_000;
-const DEFAULT_COMPACT_TARGET_CHARS = 2_500;
+const DEFAULT_COMPACT_TARGET_CHARS = 2_000;
+const MAX_INITIAL_CUSTOM_PROMPT_CHARS = 2_500;
 const DEFAULT_STREAM_CHUNK_THRESHOLD = 8_192;
 const DEFAULT_STREAM_CHUNK_SIZE = 4_096;
 
@@ -63,7 +67,10 @@ interface RegisterPayload {
   host?: string;
   url?: string;
   title?: string;
+  workspaceId?: string;
+  projectDir?: string;
   switchId?: string;
+  freshSession?: boolean;
   customInitialPrompt?: string;
 }
 
@@ -71,6 +78,9 @@ export interface TabTargetFilter {
   tabId?: number;
   connectionId?: string;
   host?: string;
+  workspaceId?: string;
+  projectDir?: string;
+  autoBindUnbound?: boolean;
 }
 
 interface ConnectionState {
@@ -80,10 +90,14 @@ interface ConnectionState {
   host?: string;
   url?: string;
   title?: string;
+  workspaceId?: string;
+  projectDir?: string;
+  workingMemory?: WorkspaceWorkingMemory;
   connectedAt: string;
   contextInitialized: boolean;
   customInitialPrompt?: string;
   lastSystemPrompt?: string;
+  lastToolContract?: string;
   turns: ConversationTurn[];
   rotationCount: number;
   lastRotatedAt?: string;
@@ -96,6 +110,8 @@ interface ConnectionState {
 
 interface PendingHandoff {
   switchId: string;
+  sourceTabId?: number;
+  sourceConnectionId?: string;
   expiresTimer: NodeJS.Timeout;
   pendingRequests: Array<{
     targetUuid: string;
@@ -103,7 +119,11 @@ interface PendingHandoff {
     callback: WSCallback;
   }>;
   queue: QueuedRequest[];
+  workspaceId?: string;
+  projectDir?: string;
+  workingMemory?: WorkspaceWorkingMemory;
   lastSystemPrompt?: string;
+  lastToolContract?: string;
   customInitialPrompt?: string;
   turns: ConversationTurn[];
   rotationCount: number;
@@ -113,7 +133,12 @@ interface PendingHandoff {
 export interface WebSocketServerOptions {
   port?: number;
   compactTargetChars?: number;
-  projectContextProvider?: () => Promise<string>;
+  projectContextProvider?: (
+    workspaceId?: string,
+    excludeWorkspaceIds?: string[],
+    projectDir?: string
+  ) => Promise<string>;
+  availableWorkspacesProvider?: () => Promise<string[]>;
   streamChunkThreshold?: number;
   streamChunkSize?: number;
 }
@@ -124,7 +149,12 @@ export class WebSocketServer {
   private pendingHandoffs = new Map<string, PendingHandoff>();
   private cancelledUuids = new Set<string>();
   private readonly compactTargetChars: number;
-  private readonly projectContextProvider: () => Promise<string>;
+  private readonly projectContextProvider: (
+    workspaceId?: string,
+    excludeWorkspaceIds?: string[],
+    projectDir?: string
+  ) => Promise<string>;
+  private readonly availableWorkspacesProvider: () => Promise<string[]>;
   private readonly streamChunkThreshold: number;
   private readonly streamChunkSize: number;
 
@@ -138,7 +168,24 @@ export class WebSocketServer {
     this.compactTargetChars = options.compactTargetChars ?? DEFAULT_COMPACT_TARGET_CHARS;
     this.projectContextProvider =
       options.projectContextProvider ??
-      (process.env.JEST_WORKER_ID ? async () => '' : () => buildActiveProjectContext());
+      (process.env.JEST_WORKER_ID
+        ? async () => ''
+        : (workspaceId?: string, excludeWorkspaceIds?: string[], projectDir?: string) =>
+            buildActiveProjectContext(undefined, workspaceId, excludeWorkspaceIds, projectDir));
+    this.availableWorkspacesProvider =
+      options.availableWorkspacesProvider ??
+      (process.env.JEST_WORKER_ID
+        ? async () => []
+        : async () => {
+            const bridges = await loadKnownBridges(true);
+            return Array.from(
+              new Set(
+                bridges
+                  .map((b) => (b.workspaceId || b.bridgeId || '').trim())
+                  .filter(Boolean)
+              )
+            );
+          });
     this.streamChunkThreshold = options.streamChunkThreshold ?? DEFAULT_STREAM_CHUNK_THRESHOLD;
     this.streamChunkSize = Math.max(512, options.streamChunkSize ?? DEFAULT_STREAM_CHUNK_SIZE);
     this.server = new WSServer({ port });
@@ -202,9 +249,70 @@ export class WebSocketServer {
     }
   }
 
+  private cancelPendingHandoffsFor(filter: {
+    switchId?: string;
+    tabId?: number;
+    connectionId?: string;
+    reason?: string;
+  }): void {
+    const reason = filter.reason || 'api error: session reset before handoff completed';
+    for (const [id, handoff] of Array.from(this.pendingHandoffs.entries())) {
+      const matchesSwitch = Boolean(filter.switchId && id === filter.switchId);
+      const matchesTab =
+        typeof filter.tabId === 'number' && handoff.sourceTabId === filter.tabId;
+      const matchesConn = Boolean(
+        filter.connectionId && handoff.sourceConnectionId === filter.connectionId
+      );
+      if (!matchesSwitch && !matchesTab && !matchesConn) continue;
+
+      clearTimeout(handoff.expiresTimer);
+      this.pendingHandoffs.delete(id);
+      for (const p of handoff.pendingRequests) {
+        p.callback('stop', reason, p.targetUuid);
+      }
+      for (const q of handoff.queue) {
+        q.callback('stop', reason, q.targetUuid);
+      }
+    }
+  }
+
+  private resetSessionState(state: ConnectionState, reason: string): void {
+    state.handedOff = false;
+    for (const [uuid, pending] of Array.from(state.pendingRequests.entries())) {
+      clearTimeout(pending.timeoutHandle);
+      state.socket.off('message', pending.listener);
+      state.pendingRequests.delete(uuid);
+      state.finalTextMap.delete(uuid);
+      pending.callback('stop', reason, uuid);
+      if (state.socket.readyState === WebSocket.OPEN) {
+        state.socket.send(
+          JSON.stringify({
+            type: CommuteEvent.CancelChat,
+            data: { uuid },
+          })
+        );
+      }
+    }
+    for (const queued of state.queue) {
+      queued.callback('stop', reason, queued.targetUuid);
+    }
+    state.queue = [];
+    state.finalTextMap.clear();
+    state.turns = [];
+    state.lastSystemPrompt = undefined;
+    state.lastToolContract = undefined;
+    state.contextInitialized = false;
+    state.rotationCount = 0;
+    state.lastRotatedAt = undefined;
+  }
+
   private applyHandoffToState(state: ConnectionState, handoff: PendingHandoff) {
     clearTimeout(handoff.expiresTimer);
+    if (handoff.workspaceId) state.workspaceId = handoff.workspaceId;
+    if (handoff.projectDir) state.projectDir = handoff.projectDir;
+    if (handoff.workingMemory) state.workingMemory = handoff.workingMemory;
     state.lastSystemPrompt = handoff.lastSystemPrompt;
+    state.lastToolContract = handoff.lastToolContract;
     if (handoff.customInitialPrompt !== undefined) {
       state.customInitialPrompt = handoff.customInitialPrompt;
     }
@@ -252,41 +360,7 @@ export class WebSocketServer {
 
         switch (jsonObject.type) {
           case CommuteEvent.Register: {
-            console.log('request register', jsonObject);
-            const rawData = jsonObject.data as unknown;
-            let switchId: string | undefined;
-            if (typeof rawData === 'number') {
-              state.tabId = rawData;
-            } else if (rawData && typeof rawData === 'object') {
-              const info = rawData as RegisterPayload;
-              if (typeof info.tabId === 'number') state.tabId = info.tabId;
-              if (typeof info.host === 'string') state.host = info.host;
-              if (typeof info.url === 'string') state.url = info.url;
-              if (typeof info.title === 'string') state.title = info.title;
-              if (typeof info.switchId === 'string' && info.switchId) switchId = info.switchId;
-              if (typeof info.customInitialPrompt === 'string') {
-                state.customInitialPrompt = info.customInitialPrompt;
-              }
-            }
-            if (typeof state.tabId === 'number' && !switchId) {
-              for (const [otherId, otherState] of Array.from(this.connections.entries())) {
-                if (otherId !== state.id && otherState.tabId === state.tabId && !otherState.handedOff) {
-                  this.cleanupConnection(otherState, 'Superseded by re-registered tab connection');
-                  this.connections.delete(otherId);
-                  try {
-                    otherState.socket.terminate();
-                  } catch {
-                    // ignore socket termination errors
-                  }
-                }
-              }
-            }
-            if (switchId && this.pendingHandoffs.has(switchId)) {
-              const handoff = this.pendingHandoffs.get(switchId)!;
-              this.pendingHandoffs.delete(switchId);
-              this.applyHandoffToState(state, handoff);
-            }
-            socket.send(JSON.stringify({ type: CommuteEvent.RegisterResponse }));
+            void this.handleRegister(state, jsonObject.data);
             break;
           }
 
@@ -313,6 +387,119 @@ export class WebSocketServer {
     });
   }
 
+  private async handleRegister(state: ConnectionState, rawData: unknown): Promise<void> {
+    console.log('request register', { type: CommuteEvent.Register, data: rawData });
+    let switchId: string | undefined;
+    let freshSession = false;
+    if (typeof rawData === 'number') {
+      state.tabId = rawData;
+    } else if (rawData && typeof rawData === 'object') {
+      const info = rawData as RegisterPayload;
+      if (typeof info.tabId === 'number') state.tabId = info.tabId;
+      if (typeof info.host === 'string') state.host = info.host;
+      if (typeof info.url === 'string') state.url = info.url;
+      if (typeof info.title === 'string') state.title = info.title;
+      if (typeof info.switchId === 'string' && info.switchId) switchId = info.switchId;
+      if (info.freshSession === true) freshSession = true;
+      if (
+        !freshSession &&
+        typeof info.workspaceId === 'string' &&
+        info.workspaceId.trim()
+      ) {
+        state.workspaceId = info.workspaceId.trim();
+      }
+      if (
+        !freshSession &&
+        typeof info.projectDir === 'string' &&
+        info.projectDir.trim()
+      ) {
+        state.projectDir = info.projectDir.trim();
+      }
+      if (typeof info.customInitialPrompt === 'string') {
+        state.customInitialPrompt = info.customInitialPrompt;
+      }
+    }
+
+    if (freshSession || !switchId) {
+      this.cancelPendingHandoffsFor({
+        tabId: state.tabId,
+        connectionId: state.id,
+        reason: 'api error: session restarted',
+      });
+    }
+    if (typeof state.tabId === 'number' && (freshSession || !switchId)) {
+      for (const [otherId, otherState] of Array.from(this.connections.entries())) {
+        if (
+          otherId !== state.id &&
+          otherState.tabId === state.tabId &&
+          (freshSession || !otherState.handedOff)
+        ) {
+          otherState.handedOff = false;
+          this.cleanupConnection(otherState, 'Superseded by re-registered tab connection');
+          this.connections.delete(otherId);
+          try {
+            otherState.socket.terminate();
+          } catch {
+            // ignore socket termination errors
+          }
+        }
+      }
+    }
+
+    if (freshSession) {
+      state.workspaceId = undefined;
+      state.projectDir = undefined;
+      state.workingMemory = undefined;
+      this.resetSessionState(state, 'api error: session restarted');
+    } else if (switchId && this.pendingHandoffs.has(switchId)) {
+      const handoff = this.pendingHandoffs.get(switchId)!;
+      this.pendingHandoffs.delete(switchId);
+      this.applyHandoffToState(state, handoff);
+    }
+
+    if (!state.workspaceId) {
+      try {
+        const available = await this.availableWorkspacesProvider();
+        const claimedByOtherTabs = new Set(
+          Array.from(this.connections.values())
+            .filter(
+              (s) =>
+                s.id !== state.id &&
+                s.socket.readyState === WebSocket.OPEN &&
+                Boolean(s.workspaceId)
+            )
+            .map((s) => s.workspaceId!)
+        );
+        const unclaimed = available.filter((ws) => ws && !claimedByOtherTabs.has(ws));
+        if (!state.workspaceId && unclaimed.length === 1) {
+          state.workspaceId = unclaimed[0];
+          console.log(
+            `[WebSocketServer] Auto-assigned tab (connection: ${state.id}, tabId: ${
+              state.tabId ?? 'unknown'
+            }) to sole unclaimed workspace '${state.workspaceId}'`
+          );
+        }
+      } catch {
+        // Ignore auto-assign lookup errors; tab remains pending until first request
+      }
+    }
+
+    if (state.socket.readyState === WebSocket.OPEN) {
+      state.socket.send(
+        JSON.stringify({
+          type: CommuteEvent.RegisterResponse,
+          data: {
+            ok: true,
+            connectionId: state.id,
+            tabId: state.tabId,
+            workspaceId: state.workspaceId,
+            projectDir: state.projectDir,
+          },
+        })
+      );
+    }
+  }
+
   private handleContextCompactRequest(
     state: ConnectionState,
     data: {
@@ -329,7 +516,9 @@ export class WebSocketServer {
     this.sendControlAck(state.socket, CommuteEvent.ContextCompactResponse, requestId, {
       ok: true,
       compactSummary,
-      systemPrompt: state.lastSystemPrompt,
+      systemPrompt: state.lastSystemPrompt
+        ? stripAgentInitSystemPrompt(state.lastSystemPrompt) || undefined
+        : undefined,
       source: 'transcript',
     });
   }
@@ -341,6 +530,8 @@ export class WebSocketServer {
       compactSummary?: string;
       contextReloaded?: boolean;
       clearQueue?: boolean;
+      cancelHandoffs?: boolean;
+      clearWorkspace?: boolean;
       url?: string;
       title?: string;
       switchId?: string;
@@ -348,7 +539,14 @@ export class WebSocketServer {
   ) {
     const requestId = data?.requestId;
 
-    if (data?.switchId && this.pendingHandoffs.has(data.switchId)) {
+    if (data?.cancelHandoffs) {
+      this.cancelPendingHandoffsFor({
+        switchId: data?.switchId,
+        tabId: state.tabId,
+        connectionId: state.id,
+        reason: 'api error: session disconnected',
+      });
+    } else if (data?.switchId && this.pendingHandoffs.has(data.switchId)) {
       const handoff = this.pendingHandoffs.get(data.switchId)!;
       this.pendingHandoffs.delete(data.switchId);
       this.applyHandoffToState(state, handoff);
@@ -356,16 +554,30 @@ export class WebSocketServer {
 
     state.finalTextMap.clear();
     if (data?.clearQueue) {
-      for (const queued of state.queue) {
-        queued.callback('stop', 'api error: queue cleared on context reset', queued.targetUuid);
+      if (data?.cancelHandoffs) {
+        this.resetSessionState(state, 'api error: queue cleared on session disconnect');
+      } else {
+        for (const queued of state.queue) {
+          queued.callback('stop', 'api error: queue cleared on context reset', queued.targetUuid);
+        }
+        state.queue = [];
       }
-      state.queue = [];
     }
 
     const compactSummary = (data?.compactSummary || '').trim();
     state.turns = compactSummary
       ? [{ role: 'system', text: compactSummary, timestamp: Date.now() }]
       : [];
+    if (!data?.contextReloaded && !compactSummary) {
+      state.lastSystemPrompt = undefined;
+    }
+    if (!data?.contextReloaded) {
+      state.lastToolContract = undefined;
+    }
+    if (data?.clearWorkspace) {
+      state.workspaceId = undefined;
+      state.workingMemory = undefined;
+    }
     state.contextInitialized = Boolean(data?.contextReloaded);
     state.rotationCount += 1;
     state.lastRotatedAt = new Date().toISOString();
@@ -379,7 +591,9 @@ export class WebSocketServer {
       lastRotatedAt: state.lastRotatedAt,
     });
 
-    this.scheduleQueuedDispatch(state);
+    if (state.queue.length > 0) {
+      this.scheduleQueuedDispatch(state);
+    }
   }
 
   private handleTabSwitchPrepare(
@@ -423,10 +637,16 @@ export class WebSocketServer {
 
     this.pendingHandoffs.set(switchId, {
       switchId,
+      sourceTabId: state.tabId,
+      sourceConnectionId: state.id,
       expiresTimer,
       pendingRequests: parkedPending,
       queue: parkedQueue,
+      workspaceId: state.workspaceId,
+      projectDir: state.projectDir,
+      workingMemory: state.workingMemory,
       lastSystemPrompt: state.lastSystemPrompt,
+      lastToolContract: state.lastToolContract,
       customInitialPrompt: state.customInitialPrompt,
       turns: [...state.turns],
       rotationCount: state.rotationCount,
@@ -561,15 +781,34 @@ export class WebSocketServer {
     try {
       console.log(`Sending request to browser (connection: ${state.id}):`, request.type, 'uuid:', targetUuid);
 
-      const { initialContext, ...requestData } = request.data;
-      if (initialContext?.system) {
-        state.lastSystemPrompt = initialContext.system;
+      const { initialContext, injectToolContractIfMissing, ...requestData } = request.data;
+      const sanitizedSystem = initialContext?.system
+        ? stripAgentInitSystemPrompt(initialContext.system)
+        : '';
+      if (sanitizedSystem) {
+        state.lastSystemPrompt = sanitizedSystem;
       }
 
       let projectContext = '';
       if (!state.contextInitialized) {
         try {
-          projectContext = (await this.projectContextProvider()).trim();
+          const otherClaimedWorkspaces = !state.workspaceId
+            ? Array.from(this.connections.values())
+                .filter(
+                  (s) =>
+                    s.id !== state.id &&
+                    s.socket.readyState === WebSocket.OPEN &&
+                    Boolean(s.workspaceId)
+                )
+                .map((s) => s.workspaceId!)
+            : undefined;
+          projectContext = (
+            await this.projectContextProvider(
+              state.workspaceId,
+              otherClaimedWorkspaces,
+              state.projectDir
+            )
+          ).trim();
         } catch {
           projectContext = '';
         }
@@ -586,8 +825,11 @@ export class WebSocketServer {
 
       let outgoingText = request.data.text;
       if (!state.contextInitialized) {
-        const customPrompt = (state.customInitialPrompt || '').trim();
-        const systemText = (initialContext?.system || '').trim();
+        const customPrompt = truncateText(
+          state.customInitialPrompt || '',
+          MAX_INITIAL_CUSTOM_PROMPT_CHARS
+        );
+        const systemText = sanitizedSystem;
         const initialUser = (initialContext?.initialUser || '').trim();
         const currentText = (request.data.text || '').trim();
 
@@ -602,6 +844,18 @@ export class WebSocketServer {
         if (parts.length > 0) {
           outgoingText = parts.join('\n\n');
         }
+        if (sanitizedSystem) {
+          state.lastToolContract = sanitizedSystem;
+        }
+      } else if (
+        injectToolContractIfMissing &&
+        sanitizedSystem &&
+        state.lastToolContract !== sanitizedSystem
+      ) {
+        outgoingText = request.data.text
+          ? `${sanitizedSystem}\n\n${request.data.text}`
+          : sanitizedSystem;
+        state.lastToolContract = sanitizedSystem;
       }
 
       const outgoingRequest: WSPayload<WSRequest> = {
@@ -717,15 +971,111 @@ export class WebSocketServer {
   }
 
   /**
-   * Picks a connection to use: prefers a fully idle one (nothing in flight).
+   * Picks a connection to use: respects explicit target filters (workspaceId, connectionId,
+   * tabId, host) and otherwise prefers a fully idle open connection.
    */
-  private pickBestConnection(): ConnectionState | null {
+  private pickBestConnection(filter?: TabTargetFilter): {
+    connection: ConnectionState | null;
+    errorReason?: string;
+    autoBindWorkspaceId?: string;
+    shouldResetContext?: boolean;
+  } {
+    let candidates = Array.from(this.connections.values()).filter(
+      (s) => s.socket.readyState === WebSocket.OPEN
+    );
+
+    if (candidates.length === 0) {
+      return { connection: null, errorReason: 'api error: no browser connected' };
+    }
+
+    if (filter?.connectionId) {
+      candidates = candidates.filter((s) => s.id === filter.connectionId);
+      if (candidates.length === 0) {
+        return {
+          connection: null,
+          errorReason: `api error: no connected browser tab for connectionId '${filter.connectionId}'`,
+        };
+      }
+    }
+
+    if (typeof filter?.tabId === 'number') {
+      candidates = candidates.filter((s) => s.tabId === filter.tabId);
+      if (candidates.length === 0) {
+        return {
+          connection: null,
+          errorReason: `api error: no connected browser tab for tabId ${filter.tabId}`,
+        };
+      }
+    }
+
+    if (filter?.host) {
+      candidates = candidates.filter(
+        (s) => s.host === filter.host || s.host?.includes(filter.host!)
+      );
+      if (candidates.length === 0) {
+        return {
+          connection: null,
+          errorReason: `api error: no connected browser tab for host '${filter.host}'`,
+        };
+      }
+    }
+
+    let autoBindWorkspaceId: string | undefined;
+    let shouldResetContext = false;
+    if (filter?.workspaceId) {
+      const wsMatches = candidates.filter((s) => s.workspaceId === filter.workspaceId);
+      if (wsMatches.length > 0) {
+        candidates = wsMatches;
+      } else if (filter.autoBindUnbound) {
+        const freshUnbound = candidates.filter(
+          (s) =>
+            !s.workspaceId &&
+            !s.contextInitialized &&
+            !s.isDispatching &&
+            s.pendingRequests.size === 0 &&
+            s.queue.length === 0 &&
+            s.turns.length === 0
+        );
+        if (freshUnbound.length > 0) {
+          candidates = freshUnbound;
+          autoBindWorkspaceId = filter.workspaceId;
+        } else {
+          // Fallback: bind an idle unbound tab (never stealing a tab bound to another workspace)
+          const idleUnbound = candidates.filter(
+            (s) =>
+              !s.workspaceId &&
+              !s.isDispatching &&
+              s.pendingRequests.size === 0 &&
+              s.queue.length === 0
+          );
+          if (idleUnbound.length === 0) {
+            return {
+              connection: null,
+              errorReason: `api error: no browser tab bound to workspace '${filter.workspaceId}'`,
+            };
+          }
+          candidates = idleUnbound;
+          autoBindWorkspaceId = filter.workspaceId;
+          shouldResetContext = true;
+        }
+      } else {
+        return {
+          connection: null,
+          errorReason: `api error: no browser tab bound to workspace '${filter.workspaceId}'`,
+        };
+      }
+    } else if (!filter?.connectionId && typeof filter?.tabId !== 'number') {
+      // Protect workspace-sticky tabs from unidentified requests when an unbound tab exists
+      const unbound = candidates.filter((s) => !s.workspaceId);
+      if (unbound.length > 0) {
+        candidates = unbound;
+      }
+    }
+
     let idle: ConnectionState | null = null;
     let leastBusy: ConnectionState | null = null;
 
-    for (const state of this.connections.values()) {
-      if (state.socket.readyState !== WebSocket.OPEN) continue;
-
+    for (const state of candidates) {
       if (!state.isDispatching && state.pendingRequests.size === 0) {
         if (!idle) idle = state;
         continue;
@@ -740,10 +1090,24 @@ export class WebSocketServer {
       }
     }
 
-    return idle || leastBusy;
+    const picked = idle || leastBusy;
+    if (shouldResetContext && picked && !picked.contextInitialized) {
+      shouldResetContext = false;
+    }
+
+    return { connection: picked, autoBindWorkspaceId, shouldResetContext };
   }
 
-  public sendRequest(request: WSPayload<WSRequest>, callback: WSCallback): void {
+  public isConnectionInitialized(filter?: TabTargetFilter): boolean {
+    const { connection } = this.pickBestConnection(filter);
+    return Boolean(connection?.contextInitialized);
+  }
+
+  public sendRequest(
+    request: WSPayload<WSRequest>,
+    callback: WSCallback,
+    targetFilter?: TabTargetFilter
+  ): void {
     const targetUuid = request.data?.uuid || '';
 
     if (!targetUuid) {
@@ -751,9 +1115,14 @@ export class WebSocketServer {
       return;
     }
 
-    const state = this.pickBestConnection();
+    const {
+      connection: state,
+      errorReason,
+      autoBindWorkspaceId,
+      shouldResetContext,
+    } = this.pickBestConnection(targetFilter);
     if (!state) {
-      callback('stop', 'api error: no browser connected', targetUuid);
+      callback('stop', errorReason || 'api error: no browser connected', targetUuid);
       return;
     }
 
@@ -765,10 +1134,89 @@ export class WebSocketServer {
       return;
     }
 
+    const incomingProjectDir =
+      typeof targetFilter?.projectDir === 'string' && targetFilter.projectDir.trim()
+        ? targetFilter.projectDir.trim()
+        : undefined;
+    const projectDirChanged = Boolean(
+      incomingProjectDir && state.projectDir !== incomingProjectDir
+    );
+    const shouldNotifyBind = Boolean(
+      (autoBindWorkspaceId && !state.workspaceId) ||
+        (incomingProjectDir && projectDirChanged)
+    );
+
+    if (autoBindWorkspaceId && !state.workspaceId) {
+      state.workspaceId = autoBindWorkspaceId;
+      console.log(
+        `[WebSocketServer] Auto-bound tab (connection: ${state.id}, tabId: ${state.tabId ?? 'unknown'}) to workspace '${autoBindWorkspaceId}'${
+          incomingProjectDir ? ` (projectDir: ${incomingProjectDir})` : ''
+        }`
+      );
+    }
+    if (incomingProjectDir && projectDirChanged) {
+      const hadDifferentProjectDir = Boolean(state.projectDir);
+      state.projectDir = incomingProjectDir;
+      if (hadDifferentProjectDir) {
+        state.contextInitialized = false;
+        state.lastSystemPrompt = undefined;
+        state.lastToolContract = undefined;
+      }
+    }
+    if (shouldResetContext) {
+      state.contextInitialized = false;
+      state.lastSystemPrompt = undefined;
+      state.lastToolContract = undefined;
+    }
+
     if (!state.isDispatching && state.pendingRequests.size === 0) {
+      if (shouldNotifyBind && state.workspaceId) {
+        state.isDispatching = true;
+        void this.sendControlRequest(
+          { connectionId: state.id },
+          CommuteEvent.WorkspaceBind,
+          CommuteEvent.WorkspaceBindResponse,
+          {
+            workspaceId: state.workspaceId,
+            ...(state.projectDir ? { projectDir: state.projectDir } : {}),
+          },
+          2000
+        )
+          .catch(() => {
+            // Allow binding even on older content script versions
+          })
+          .finally(() => {
+            if (this.cancelledUuids.delete(targetUuid)) {
+              state.isDispatching = false;
+              this.scheduleQueuedDispatch(state);
+              return;
+            }
+            if (state.socket.readyState !== WebSocket.OPEN) {
+              state.isDispatching = false;
+              callback('stop', 'api error: browser not connected', targetUuid);
+              return;
+            }
+            void this.dispatch(state, request, targetUuid, callback);
+          });
+        return;
+      }
       // Connection is free — send immediately
       void this.dispatch(state, request, targetUuid, callback);
     } else {
+      if (shouldNotifyBind && state.workspaceId) {
+        void this.sendControlRequest(
+          { connectionId: state.id },
+          CommuteEvent.WorkspaceBind,
+          CommuteEvent.WorkspaceBindResponse,
+          {
+            workspaceId: state.workspaceId,
+            ...(state.projectDir ? { projectDir: state.projectDir } : {}),
+          },
+          2000
+        ).catch(() => {
+          // Allow binding even on older content script versions
+        });
+      }
       // Connection is busy with another request — wait our turn so the two
       // never overlap on the same socket
       console.log(`Connection ${state.id} busy, queuing request uuid: ${targetUuid}`);
@@ -791,6 +1239,8 @@ export class WebSocketServer {
       host: state.host,
       url: state.url,
       title: state.title,
+      workspaceId: state.workspaceId,
+      projectDir: state.projectDir,
       connectedAt: state.connectedAt,
       readyState: state.socket.readyState,
       contextInitialized: state.contextInitialized,
@@ -811,10 +1261,84 @@ export class WebSocketServer {
         host: state.host,
         url: state.url,
         title: state.title,
+        workspaceId: state.workspaceId,
+        projectDir: state.projectDir,
+        contextInitialized: state.contextInitialized,
         connectedAt: state.connectedAt,
         inFlightCount: state.pendingRequests.size,
         queuedCount: state.queue.length,
       }));
+  }
+
+  public async bindWorkspace(
+    target: TabTargetFilter,
+    workspaceId: string,
+    projectDir?: string
+  ): Promise<{
+    ok: boolean;
+    connectionId: string;
+    tabId?: number;
+    host?: string;
+    workspaceId: string;
+    projectDir?: string;
+  }> {
+    const state = this.findConnection(target);
+    const normalized = workspaceId.trim();
+    const normalizedProjectDir =
+      typeof projectDir === 'string' && projectDir.trim() ? projectDir.trim() : undefined;
+    state.workspaceId = normalized || undefined;
+    if (normalizedProjectDir !== undefined) {
+      state.projectDir = normalizedProjectDir;
+    }
+    try {
+      await this.sendControlRequest(
+        { connectionId: state.id },
+        CommuteEvent.WorkspaceBind,
+        CommuteEvent.WorkspaceBindResponse,
+        {
+          workspaceId: normalized,
+          ...(state.projectDir ? { projectDir: state.projectDir } : {}),
+        },
+        5000
+      );
+    } catch {
+      // Allow binding even on tabs with older content script versions
+    }
+    return {
+      ok: true,
+      connectionId: state.id,
+      tabId: state.tabId,
+      host: state.host,
+      workspaceId: normalized,
+      projectDir: state.projectDir,
+    };
+  }
+
+  public async checkSelectorHealth(target: TabTargetFilter = {}) {
+    return this.sendControlRequest<{
+      ok: boolean;
+      healthy: boolean;
+      missingRequired: string[];
+      tabId?: number;
+      host?: string;
+      workspaceId?: string;
+    }>(
+      target,
+      CommuteEvent.SelectorHealthCheck,
+      CommuteEvent.SelectorHealthCheckResponse,
+      {},
+      8000
+    );
+  }
+
+  public setConnectionWorkingMemory(
+    target: TabTargetFilter,
+    memory: WorkspaceWorkingMemory
+  ): void {
+    const { connection } = this.pickBestConnection(target);
+    if (connection) {
+      connection.workingMemory = memory;
+    }
   }
 
   public close(): Promise<void> {
@@ -855,6 +1379,15 @@ export class WebSocketServer {
         throw new Error(`No connected tab found for tabId ${target.tabId}`);
       }
       return match;
+    }
+
+    if (target.workspaceId) {
+      const wsMatches = open.filter((s) => s.workspaceId === target.workspaceId);
+      if (wsMatches.length === 1) return wsMatches[0];
+      if (wsMatches.length > 1) {
+        return wsMatches[0];
+      }
+      throw new Error(`No connected tab bound to workspace "${target.workspaceId}"`);
     }
 
     if (target.host) {

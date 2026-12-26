@@ -20,6 +20,12 @@ export interface ServiceRuntimeState {
 
 export interface GptApiConnectionSummary {
   id: string;
+  tabId?: number;
+  host?: string;
+  url?: string;
+  title?: string;
+  workspaceId?: string;
+  projectDir?: string;
   readyState: number;
   contextInitialized: boolean;
   inFlightCount: number;

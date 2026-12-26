@@ -23,12 +23,25 @@ export enum ConnectWindowEnum {
     GetPendingCompactReload = 'GET_PENDING_COMPACT_RELOAD',
     SetPendingCompactReload = 'SET_PENDING_COMPACT_RELOAD',
     ClearPendingCompactReload = 'CLEAR_PENDING_COMPACT_RELOAD',
+    UpdateSessionWorkspace = 'UPDATE_SESSION_WORKSPACE',
 }
 
 export interface TabSession {
     tabId: number;
     apiPort: number;
     socketPort: number;
+    workspaceId?: string;
+    projectDir?: string;
+}
+
+export interface WorkspaceWorkingMemory {
+    workspaceId: string;
+    goal: string;
+    plan?: string;
+    filesTouched: string[];
+    keyDecisions: string[];
+    openErrors: string[];
+    updatedAt: string;
 }
 
 
