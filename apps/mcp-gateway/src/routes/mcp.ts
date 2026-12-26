@@ -1,8 +1,9 @@
 import { Router, Request, Response } from 'express';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { randomUUID } from 'crypto';
-import { BridgeManager } from '../services/bridge-manager';
+import { BridgeManager, ToolsChangedEvent } from '../services/bridge-manager';
 import {
   BUILTIN_BROWSER_TOOLS,
   executeBuiltinBrowserTool,
@@ -11,14 +12,64 @@ import {
 import { createSdkMcpServer } from '../services/mcp-server';
 import { JsonRpcRequest } from '../types';
 
+interface ActiveMcpSession {
+  sessionId: string;
+  transportType: 'sse' | 'streamable';
+  transport: SSEServerTransport | StreamableHTTPServerTransport;
+  server: Server;
+  workspaceId?: string;
+  debounceTimer?: NodeJS.Timeout;
+}
+
+const TOOL_LIST_CHANGED_DEBOUNCE_MS = 150;
+
 export function createMcpRouter(bridgeManager: BridgeManager): Router {
   const router = Router();
   const startedAt = new Date();
   const startedAtMs = Date.now();
+  let toolsListChangedCount = 0;
 
-  // Active SSE Transports map by sessionId
-  const sseTransports = new Map<string, SSEServerTransport>();
-  const streamableTransports = new Map<string, StreamableHTTPServerTransport>();
+  // Track active MCP SDK sessions (SSE & Streamable HTTP) so we can broadcast
+  // `notifications/tools/list_changed` whenever aggregated tools change.
+  const activeSessions = new Map<string, ActiveMcpSession>();
+
+  const scheduleSessionToolListChanged = (session: ActiveMcpSession) => {
+    if (session.debounceTimer) {
+      clearTimeout(session.debounceTimer);
+    }
+    session.debounceTimer = setTimeout(() => {
+      session.debounceTimer = undefined;
+      if (!activeSessions.has(session.sessionId)) return;
+      session.server
+        .sendToolListChanged()
+        .then(() => {
+          toolsListChangedCount += 1;
+        })
+        .catch(() => {
+          // Ignore closed/half-open streams (e.g. Streamable HTTP client without GET /mcp listener)
+        });
+    }, TOOL_LIST_CHANGED_DEBOUNCE_MS);
+  };
+
+  const cleanupSession = (sessionId: string) => {
+    const session = activeSessions.get(sessionId);
+    if (!session) return;
+    if (session.debounceTimer) {
+      clearTimeout(session.debounceTimer);
+    }
+    activeSessions.delete(sessionId);
+  };
+
+  bridgeManager.subscribeToolsChanged((event: ToolsChangedEvent) => {
+    for (const session of activeSessions.values()) {
+      const matchesScope = session.workspaceId
+        ? event.scope === 'workspace' && event.workspaceId === session.workspaceId
+        : event.scope === 'global';
+      if (matchesScope) {
+        scheduleSessionToolListChanged(session);
+      }
+    }
+  });
 
   /**
    * Health Check Endpoint
@@ -31,6 +82,8 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
       uptimeMs: Date.now() - startedAtMs,
       startedAt: startedAt.toISOString(),
       activeBridgesCount: bridges.length,
+      activeSessionsCount: activeSessions.size,
+      toolsListChangedCount,
       bridges: bridges.map((b) => ({
         connectionId: b.connectionId,
         bridgeId: b.bridgeId,
@@ -39,6 +92,10 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
         clientName: b.clientName,
         connectedAt: b.connectedAt,
         toolsCount: b.tools.length,
+        healthStatus: b.healthStatus || 'healthy',
+        latencyMs: b.latencyMs,
+        missedPongs: b.missedPongs || 0,
+        lastPongAt: b.lastPongAt,
       })),
     });
   });
@@ -60,9 +117,31 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
         projectContext: b.projectContext,
         clientName: b.clientName,
         connectedAt: b.connectedAt,
+        healthStatus: b.healthStatus || 'healthy',
+        latencyMs: b.latencyMs,
+        missedPongs: b.missedPongs || 0,
+        lastPongAt: b.lastPongAt,
         tools: b.tools,
       })),
       aggregatedTools,
+    });
+  });
+
+  /**
+   * Ask connected bridges to re-run tools/list on their local stdio MCP servers.
+   * Any resulting definition changes trigger `notifications/tools/list_changed`.
+   */
+  router.post('/bridges/refresh-tools', (req: Request, res: Response) => {
+    const workspaceId =
+      (req.query.workspaceId as string) ||
+      (req.headers['x-workspace-id'] as string) ||
+      (req.body?.workspaceId as string) ||
+      undefined;
+    const notifiedBridges = bridgeManager.requestToolsRefresh(workspaceId);
+    res.json({
+      ok: true,
+      workspaceId,
+      notifiedBridges,
     });
   });
 
@@ -76,16 +155,23 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
 
     const messagesEndpoint = `${req.baseUrl || ''}/messages`;
     const transport = new SSEServerTransport(messagesEndpoint, res);
-    sseTransports.set(transport.sessionId, transport);
+    const workspaceId =
+      (req.query.workspaceId as string) || (req.headers['x-workspace-id'] as string) || undefined;
+    const sdkMcpServer = createSdkMcpServer(bridgeManager, workspaceId);
+
+    activeSessions.set(transport.sessionId, {
+      sessionId: transport.sessionId,
+      transportType: 'sse',
+      transport,
+      server: sdkMcpServer,
+      workspaceId,
+    });
 
     transport.onclose = () => {
       console.log(`[Gateway SSE] SSE session closed: ${transport.sessionId}`);
-      sseTransports.delete(transport.sessionId);
+      cleanupSession(transport.sessionId);
     };
 
-    const workspaceId =
-      (req.query.workspaceId as string) || (req.headers['x-workspace-id'] as string);
-    const sdkMcpServer = createSdkMcpServer(bridgeManager, workspaceId);
     await sdkMcpServer.connect(transport);
   });
 
@@ -94,7 +180,10 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
    */
   router.post('/messages', async (req: Request, res: Response) => {
     const sessionId = req.query.sessionId as string;
-    const transport = sessionId ? sseTransports.get(sessionId) : undefined;
+    const session = sessionId ? activeSessions.get(sessionId) : undefined;
+    const transport = session?.transportType === 'sse'
+      ? (session.transport as SSEServerTransport)
+      : undefined;
 
     if (transport) {
       await transport.handlePostMessage(req, res, req.body);
@@ -135,7 +224,11 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
    */
   router.post('/mcp', async (req: Request, res: Response) => {
     const sessionId = req.headers['mcp-session-id'] as string | undefined;
-    let transport = sessionId ? streamableTransports.get(sessionId) : undefined;
+    const existingSession = sessionId ? activeSessions.get(sessionId) : undefined;
+    let transport =
+      existingSession?.transportType === 'streamable'
+        ? (existingSession.transport as StreamableHTTPServerTransport)
+        : undefined;
 
     if (!transport) {
       const jsonRpcReq = req.body as JsonRpcRequest;
@@ -206,20 +299,27 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
         return;
       }
 
+      const sdkMcpServer = createSdkMcpServer(bridgeManager, workspaceId);
+
       transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (newSessionId) => {
-          streamableTransports.set(newSessionId, transport!);
+          activeSessions.set(newSessionId, {
+            sessionId: newSessionId,
+            transportType: 'streamable',
+            transport: transport!,
+            server: sdkMcpServer,
+            workspaceId: workspaceId || undefined,
+          });
         },
       });
 
       transport.onclose = () => {
         if (transport?.sessionId) {
-          streamableTransports.delete(transport.sessionId);
+          cleanupSession(transport.sessionId);
         }
       };
 
-      const sdkMcpServer = createSdkMcpServer(bridgeManager, workspaceId);
       await sdkMcpServer.connect(transport);
     }
 
@@ -228,7 +328,11 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
 
   router.get('/mcp', async (req: Request, res: Response) => {
     const sessionId = req.headers['mcp-session-id'] as string | undefined;
-    const transport = sessionId ? streamableTransports.get(sessionId) : undefined;
+    const session = sessionId ? activeSessions.get(sessionId) : undefined;
+    const transport =
+      session?.transportType === 'streamable'
+        ? (session.transport as StreamableHTTPServerTransport)
+        : undefined;
 
     if (!transport) {
       res.status(400).json({
@@ -244,7 +348,11 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
 
   router.delete('/mcp', async (req: Request, res: Response) => {
     const sessionId = req.headers['mcp-session-id'] as string | undefined;
-    const transport = sessionId ? streamableTransports.get(sessionId) : undefined;
+    const session = sessionId ? activeSessions.get(sessionId) : undefined;
+    const transport =
+      session?.transportType === 'streamable'
+        ? (session.transport as StreamableHTTPServerTransport)
+        : undefined;
 
     if (!transport) {
       res.status(404).json({
@@ -256,7 +364,7 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
     }
 
     await transport.handleRequest(req, res);
-    streamableTransports.delete(sessionId!);
+    cleanupSession(sessionId!);
   });
 
   return router;

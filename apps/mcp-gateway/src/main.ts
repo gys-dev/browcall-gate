@@ -4,13 +4,17 @@ import cors from 'cors';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import dotenv from 'dotenv';
-import { BridgeManager } from './services/bridge-manager';
+import { BridgeManager, HealthCheckOptions } from './services/bridge-manager';
 import { createMcpRouter } from './routes/mcp';
 import { GatewayWsMessage } from './types';
 
 dotenv.config();
 
-export function startGateway(httpPortArg?: number, wsPortArg?: number) {
+export function startGateway(
+  httpPortArg?: number,
+  wsPortArg?: number,
+  healthOptions?: HealthCheckOptions
+) {
   const httpPort =
     httpPortArg || (process.env.GATEWAY_HTTP_PORT ? Number(process.env.GATEWAY_HTTP_PORT) : 8767);
   const wsPort =
@@ -81,7 +85,12 @@ export function startGateway(httpPortArg?: number, wsPortArg?: number) {
         }
 
         if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong' }));
+          ws.send(JSON.stringify({ type: 'pong', requestId: msg.requestId, payload: msg.payload }));
+          return;
+        }
+
+        if (msg.type === 'pong' && registeredConnectionId) {
+          bridgeManager.handleBridgePong(registeredConnectionId, msg);
           return;
         }
       } catch (err: any) {
@@ -105,6 +114,11 @@ export function startGateway(httpPortArg?: number, wsPortArg?: number) {
 
   wss.on('listening', () => {
     console.log(`[Gateway WS] WebSocket server listening on ws://localhost:${wsPort}`);
+    bridgeManager.startHealthCheckLoop(healthOptions);
+  });
+
+  wss.on('close', () => {
+    bridgeManager.stopHealthCheckLoop();
   });
 
   server.listen(httpPort, () => {

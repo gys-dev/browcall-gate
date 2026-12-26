@@ -1,6 +1,35 @@
+import { createHash } from 'crypto';
 import WebSocket from 'ws';
 import { BridgeConfig, GatewayWsMessage, McpTool } from '../types';
 import { LocalMcpProcessManager } from './mcp-process';
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (value && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalizeValue(entry);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function computeToolsHash(tools: McpTool[]): string {
+  const normalized = tools
+    .map((t) => ({
+      name: t.name,
+      description: t.description || '',
+      inputSchema: canonicalizeValue(t.inputSchema || { type: 'object', properties: {} }),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+}
 
 export class GatewayClient {
   private ws: WebSocket | null = null;
@@ -26,7 +55,28 @@ export class GatewayClient {
    */
   public connect(tools: McpTool[]): void {
     this.tools = tools;
+    this.processManager.setOnToolsChanged((updatedTools) => {
+      this.sendToolsUpdate(updatedTools);
+    });
     this.initWebSocket();
+  }
+
+  public sendToolsUpdate(tools: McpTool[]): void {
+    this.tools = tools;
+    if (!this.isConnected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const updateMsg: GatewayWsMessage = {
+      type: 'tools_update',
+      bridgeId: this.config.bridgeId,
+      payload: {
+        tools,
+      },
+    };
+    console.log(
+      `[GatewayClient] Sending tools_update for bridgeId '${this.config.bridgeId}' (${tools.length} tools)`
+    );
+    this.ws.send(JSON.stringify(updateMsg));
   }
 
   private initWebSocket(): void {
@@ -52,6 +102,11 @@ export class GatewayClient {
       const freshContext = this.contextRefresher ? this.contextRefresher() : this.config.projectContext;
       if (freshContext) {
         this.config.projectContext = freshContext;
+      }
+
+      const latestTools = this.processManager.getAllTools();
+      if (latestTools.length > 0) {
+        this.tools = latestTools;
       }
 
       // Send register message to Gateway
@@ -112,8 +167,27 @@ export class GatewayClient {
           return;
         }
 
+        if (msg.type === 'refresh_tools') {
+          console.log(`[GatewayClient] Received refresh_tools request from Gateway`);
+          const updatedTools = await this.processManager.refreshAllTools();
+          this.sendToolsUpdate(updatedTools);
+          return;
+        }
+
         if (msg.type === 'ping') {
-          this.ws?.send(JSON.stringify({ type: 'pong' }));
+          const latestTools = this.processManager.getAllTools();
+          const toolsForHash = latestTools.length > 0 ? latestTools : this.tools;
+          const pongMsg: GatewayWsMessage = {
+            type: 'pong',
+            requestId: msg.requestId,
+            bridgeId: this.config.bridgeId,
+            payload: {
+              timestamp: msg.payload?.timestamp,
+              toolsCount: toolsForHash.length,
+              toolsHash: computeToolsHash(toolsForHash),
+            },
+          };
+          this.ws?.send(JSON.stringify(pongMsg));
         }
       } catch (err: any) {
         console.error('[GatewayClient] Error processing Gateway message:', err?.message || err);
@@ -139,6 +213,7 @@ export class GatewayClient {
   }
 
   public disconnect(): void {
+    this.processManager.setOnToolsChanged(undefined);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.ws) {
       this.ws.close();

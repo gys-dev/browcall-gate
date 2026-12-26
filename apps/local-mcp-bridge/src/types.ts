@@ -41,7 +41,16 @@ export interface McpTool {
 }
 
 export interface GatewayWsMessage {
-  type: 'request' | 'response' | 'register' | 'tools_update' | 'ping' | 'pong' | 'refresh_context' | 'context_updated';
+  type:
+    | 'request'
+    | 'response'
+    | 'register'
+    | 'tools_update'
+    | 'refresh_tools'
+    | 'ping'
+    | 'pong'
+    | 'refresh_context'
+    | 'context_updated';
   requestId?: string | number;
   bridgeId?: string;
   payload?: any;

@@ -257,12 +257,14 @@ Executes a tool on a local machine through the bridge router:
 ### 4. Gateway Diagnostics Endpoints
 
 #### `GET /health`
-Returns gateway status and connected bridge metrics:
+Returns gateway status, connected bridge metrics, active MCP sessions, and notification counters:
 ```json
 {
   "status": "ok",
   "service": "mcp-gateway",
   "activeBridgesCount": 1,
+  "activeSessionsCount": 2,
+  "toolsListChangedCount": 3,
   "bridges": [
     {
       "bridgeId": "gpt_inner_call",
@@ -277,6 +279,53 @@ Returns gateway status and connected bridge metrics:
 
 #### `GET /bridges`
 Returns all registered bridges and aggregated tool list.
+
+#### `POST /bridges/refresh-tools`
+Requests matching connected bridges (optionally scoped by `?workspaceId=`, `x-workspace-id`, or JSON body `{ "workspaceId": "..." }`) to re-query `tools/list` on their local stdio MCP servers and push updated definitions back via `tools_update`:
+```bash
+curl -X POST "http://localhost:8767/bridges/refresh-tools?workspaceId=my_project"
+```
+
+---
+
+## 🔄 Dynamic Tool Reload (`notifications/tools/list_changed`)
+
+Provider URLs (`/mcp`, `/sse`, `/messages`) stay stable while tool lists update dynamically. The Gateway advertises `capabilities.tools.listChanged: true` and broadcasts `notifications/tools/list_changed` to matching active SSE and Streamable HTTP sessions whenever effective tool definitions change.
+
+### Conditions That Trigger a Reload
+
+**On `local-mcp-bridge` (pushes `tools_update` to Gateway):**
+1. A local stdio MCP server emits JSON-RPC `notifications/tools/list_changed` (`id === undefined`).
+2. A local stdio MCP server process exits while it had registered tools (`managed.tools.length > 0`).
+3. The Gateway sends `{ type: "refresh_tools" }` (triggered via `POST /bridges/refresh-tools`, periodic poll, degraded-to-healthy recovery, or `toolsHash` drift detected on `pong`).
+4. A Gateway-forwarded `tools/list` request refreshes `managed.tools` and detects a change.
+5. The bridge reconnects over WebSocket (`ws.on('open')`), registering its latest `getAllTools()`.
+
+*(Debounced by `150ms` and hash-deduplicated before sending `tools_update`.)*
+
+**On `mcp-gateway` (broadcasts `notifications/tools/list_changed` to clients):**
+1. Bridge connects (`registerConnection`).
+2. Bridge disconnects or fails health checks (`removeConnection` after `GATEWAY_MAX_MISSED_PONGS` missed pongs).
+3. Bridge sends updated tools (`updateBridgeTools` from `tools_update`, or attached directly on `pong`).
+
+**Gateway → Bridge Health Check Loop (auto-enabled on start):**
+- Sends `{ type: "ping", requestId, payload: { timestamp } }` to each connected bridge on an interval (`GATEWAY_HEALTH_INTERVAL_MS`, default `15000`).
+- Each bridge replies with `{ type: "pong", requestId, payload: { timestamp, toolsCount, toolsHash } }`, updating `healthStatus` (`healthy` / `degraded` / `stale`), `latencyMs`, `missedPongs`, and `lastPongAt` in `GET /health` and `GET /bridges`.
+- If `pong.payload.toolsHash` drifts from the Gateway's last known hash, or the bridge recovers from `degraded`, the Gateway immediately sends `{ type: "refresh_tools" }` so the bridge emits `tools_update`.
+- Every `GATEWAY_TOOLS_POLL_INTERVAL_MS` (default `60000`), the Gateway also requests `refresh_tools` as a safety net for silent local stdio schema changes.
+- After `GATEWAY_MAX_MISSED_PONGS` (default `2`) missed pongs, the Gateway terminates the stale socket and removes its tools (broadcasting `notifications/tools/list_changed`).
+
+The Gateway computes a canonicalized SHA-256 fingerprint over sorted `{ name, description, inputSchema }` and emits only when the fingerprint actually changes:
+- **Global scope (`__all__`)** → notifies active sessions with **no** `workspaceId` filter (including `<workspaceId>__<tool>` collision-prefix changes).
+- **Workspace scope (`conn.workspaceId`)** → notifies only active sessions bound to that exact `workspaceId`.
+- Notifications are debounced by `150ms` per session.
+
+### Conditions That Do **Not** Trigger a Reload
+- Identical `tools_update` payloads (even if tool array ordering or JSON object key ordering differs).
+- Changes on workspace **B** for MCP sessions scoped to workspace **A**.
+- Silent schema edits inside a local stdio MCP server that does not emit `notifications/tools/list_changed` (call `POST /bridges/refresh-tools` or restart the bridge).
+
+> **Note (Streamable HTTP):** Server-initiated `notifications/tools/list_changed` events are delivered over the session's open `GET /mcp` SSE stream. Clients without an open listener stream still receive the latest live tool list on their next `tools/list` call.
 
 ---
 
