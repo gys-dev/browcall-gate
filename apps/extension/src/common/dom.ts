@@ -31,6 +31,10 @@ function buildOverlayMarkup(): string {
                     <span class="hud-chip-value" id="sockValue">0</span>
                 </div>
             </div>
+            <div class="hud-chip hud-workspace-chip hud-workspace-auto" id="hudWorkspaceChip" title="Waiting for workspace auto-assignment">
+                <span class="hud-chip-label">WORKSPACE</span>
+                <span class="hud-chip-value hud-workspace-value" id="workspaceValue">AUTO</span>
+            </div>
             <div class="hud-occupied-badge hud-hidden" id="hudOccupiedBadge">
                 <span class="hud-occupied-dot"></span>
                 <span id="hudOccupiedLabel">TASK RUNNING</span>
@@ -132,6 +136,38 @@ export function updateStatus(
     updateCellValue(target, 'portValue', port);
     updateCellValue(target, 'sockValue', socket);
     updateCellValue(target, 'statusColumn', status.toUpperCase());
+}
+
+export function updateWorkspace(
+    workspaceId?: string,
+    projectDir?: string,
+    container?: HTMLElement | null
+) {
+    const target = container || document.getElementById(OVERLAY_ID);
+    if (!target) return;
+
+    const normalizedWs = typeof workspaceId === 'string' ? workspaceId.trim() : '';
+    const normalizedDir = typeof projectDir === 'string' ? projectDir.trim() : '';
+    const chip = target.querySelector<HTMLElement>('#hudWorkspaceChip');
+    const valueEl = target.querySelector<HTMLElement>('#workspaceValue');
+
+    if (valueEl) {
+        valueEl.textContent = normalizedWs || 'AUTO';
+    }
+
+    if (chip) {
+        if (normalizedWs) {
+            chip.classList.remove('hud-workspace-auto');
+            chip.classList.add('hud-workspace-bound');
+            chip.title = normalizedDir
+                ? `Workspace: ${normalizedWs}\nPath: ${normalizedDir}`
+                : `Workspace: ${normalizedWs}`;
+        } else {
+            chip.classList.remove('hud-workspace-bound');
+            chip.classList.add('hud-workspace-auto');
+            chip.title = 'Waiting for workspace auto-assignment';
+        }
+    }
 }
 
 export function setOccupied(occupied: boolean, label = 'TASK RUNNING') {

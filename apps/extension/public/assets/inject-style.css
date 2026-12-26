@@ -124,6 +124,39 @@
     font-weight: 600;
 }
 
+.hud-workspace-chip {
+    justify-content: space-between;
+    gap: 8px;
+    padding: 3px 7px;
+    transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.hud-workspace-value {
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 10px;
+}
+
+.hud-workspace-auto {
+    border-color: rgba(245, 158, 11, 0.35);
+    background: rgba(120, 53, 15, 0.18);
+}
+
+.hud-workspace-auto .hud-workspace-value {
+    color: #fbbf24;
+}
+
+.hud-workspace-bound {
+    border-color: rgba(34, 211, 238, 0.45);
+    background: rgba(8, 51, 68, 0.35);
+}
+
+.hud-workspace-bound .hud-workspace-value {
+    color: #22d3ee;
+}
+
 .hud-occupied-badge {
     display: flex;
     align-items: center;

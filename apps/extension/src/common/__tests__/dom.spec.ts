@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ensureStatusOverlay, showOverlay, updateStatus } from '../dom';
+import { ensureStatusOverlay, showOverlay, updateStatus, updateWorkspace } from '../dom';
 
 describe('dom overlay lifecycle', () => {
     beforeEach(() => {
@@ -46,5 +46,23 @@ describe('dom overlay lifecycle', () => {
         expect(recovered.querySelector('#portValue')?.textContent).toBe('8766');
         expect(recovered.querySelector('#sockValue')?.textContent).toBe('8765');
         expect(recovered.querySelector('#statusColumn')?.textContent).toBe('CONNECTED');
+    });
+
+    it('updates bound workspace badge, CSS class, and projectDir tooltip in floating HUD', () => {
+        showOverlay(true);
+        const overlay = document.getElementById('contentAppStatus') as HTMLElement;
+        expect(overlay.querySelector('#workspaceValue')?.textContent).toBe('AUTO');
+        expect(overlay.querySelector('#hudWorkspaceChip')?.classList.contains('hud-workspace-auto')).toBe(true);
+
+        updateWorkspace('mighty_note_backend', '/Users/dev/mighty_note_backend');
+        expect(overlay.querySelector('#workspaceValue')?.textContent).toBe('mighty_note_backend');
+        const chip = overlay.querySelector('#hudWorkspaceChip') as HTMLElement;
+        expect(chip.classList.contains('hud-workspace-bound')).toBe(true);
+        expect(chip.title).toContain('mighty_note_backend');
+        expect(chip.title).toContain('/Users/dev/mighty_note_backend');
+
+        updateWorkspace(undefined);
+        expect(overlay.querySelector('#workspaceValue')?.textContent).toBe('AUTO');
+        expect(chip.classList.contains('hud-workspace-auto')).toBe(true);
     });
 });
