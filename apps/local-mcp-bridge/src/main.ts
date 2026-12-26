@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { execFileSync } from 'child_process';
 import dotenv from 'dotenv';
 import { BridgeConfig } from './types';
 import { LocalMcpProcessManager } from './services/mcp-process';
@@ -104,30 +105,133 @@ function isHomePrefixedPath(value: string): boolean {
   );
 }
 
-export function buildBridgeProjectContext(projectDir: string, maxChars = 2500): string {
-  const docCandidates = ['AGENTS.md', 'CLAUDE.md', 'README.md'];
-  const snippets: string[] = [];
+const IGNORED_TREE_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  '.nx',
+  'coverage',
+  '.next',
+  '.cache',
+  'tmp',
+]);
+
+function readGitManifestSection(projectDir: string): string {
+  try {
+    const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: projectDir,
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const statusRaw = execFileSync('git', ['status', '--short'], {
+      cwd: projectDir,
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const statusLines = statusRaw
+      ? statusRaw.split(/\r?\n/).slice(0, 20)
+      : ['(clean working tree)'];
+    const suffix = statusRaw && statusRaw.split(/\r?\n/).length > 20 ? '\n  ... (more changes)' : '';
+    return `[Git]\nBranch: ${branch}\nStatus:\n  ${statusLines.join('\n  ')}${suffix}`;
+  } catch {
+    return '';
+  }
+}
+
+function readPackageScriptsSection(projectDir: string): string {
+  try {
+    const pkgPath = path.join(projectDir, 'package.json');
+    if (!fs.existsSync(pkgPath) || !fs.statSync(pkgPath).isFile()) return '';
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+      name?: string;
+      scripts?: Record<string, string>;
+    };
+    const scriptKeys = pkg.scripts ? Object.keys(pkg.scripts).slice(0, 20) : [];
+    if (!pkg.name && scriptKeys.length === 0) return '';
+    const lines = ['[Package]'];
+    if (pkg.name) lines.push(`Name: ${pkg.name}`);
+    if (scriptKeys.length > 0) lines.push(`Scripts: ${scriptKeys.join(', ')}`);
+    return lines.join('\n');
+  } catch {
+    return '';
+  }
+}
+
+function buildDirectoryTree(projectDir: string, maxDepth = 2, maxEntries = 45): string {
+  const lines: string[] = [];
+
+  const walk = (dir: string, depth: number, prefix: string) => {
+    if (lines.length >= maxEntries || depth > maxDepth) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => {
+      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const entry of entries) {
+      if (lines.length >= maxEntries) break;
+      if (IGNORED_TREE_DIRS.has(entry.name)) continue;
+      if (entry.name.startsWith('.') && entry.name !== '.knowns') continue;
+      const suffix = entry.isDirectory() ? '/' : '';
+      lines.push(`${prefix}${entry.name}${suffix}`);
+      if (entry.isDirectory() && depth < maxDepth) {
+        walk(path.join(dir, entry.name), depth + 1, `${prefix}  `);
+      }
+    }
+  };
+
+  walk(projectDir, 1, '  ');
+  if (lines.length === 0) return '';
+  return `[Directory Tree]\n${lines.join('\n')}`;
+}
+
+export function buildBridgeProjectContext(projectDir: string, maxChars = 3200): string {
+  const sections: string[] = [];
   let remaining = maxChars;
 
+  const pushSection = (section: string, cap = remaining) => {
+    const trimmed = section.trim();
+    if (!trimmed || remaining <= 100) return;
+    const budget = Math.min(remaining, cap);
+    const bounded =
+      trimmed.length > budget
+        ? `${trimmed.slice(0, Math.max(0, budget - 16)).trimEnd()}\n...[truncated]`
+        : trimmed;
+    sections.push(bounded);
+    remaining -= bounded.length + 2;
+  };
+
+  pushSection(readGitManifestSection(projectDir), 700);
+  pushSection(readPackageScriptsSection(projectDir), 400);
+  pushSection(buildDirectoryTree(projectDir, 2, 40), 800);
+
+  const docCandidates = ['AGENTS.md', 'CLAUDE.md', 'README.md'];
   for (const filename of docCandidates) {
-    if (remaining <= 120) break;
+    if (remaining <= 140) break;
     const filePath = path.join(projectDir, filename);
     try {
       if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) continue;
       const raw = fs.readFileSync(filePath, 'utf8').trim();
       if (!raw) continue;
-      const budget = Math.min(remaining - filename.length - 12, 1200);
+      const budget = Math.min(remaining - filename.length - 12, 900);
       if (budget <= 50) continue;
       const excerpt = raw.length > budget ? `${raw.slice(0, budget).trimEnd()}\n...[truncated]` : raw;
       const block = `[${filename}]\n${excerpt}`;
-      snippets.push(block);
+      sections.push(block);
       remaining -= block.length + 2;
     } catch {
       // ignore unreadable files
     }
   }
 
-  return snippets.join('\n\n');
+  return sections.join('\n\n');
 }
 
 export function sanitizeWorkspaceId(folderPath: string): string {
@@ -231,7 +335,9 @@ export async function startBridge(configPath?: string) {
   console.log(`[Bridge Main] Initialized with Workspace ID: '${config.workspaceId}', Bridge ID: '${config.bridgeId}'`);
 
   const processManager = new LocalMcpProcessManager();
-  const gatewayClient = new GatewayClient(config, processManager);
+  const gatewayClient = new GatewayClient(config, processManager, () =>
+    config.projectDir ? buildBridgeProjectContext(config.projectDir) : ''
+  );
 
   // Initialize local MCP servers
   console.log('[Bridge Main] Initializing local MCP processes...');
