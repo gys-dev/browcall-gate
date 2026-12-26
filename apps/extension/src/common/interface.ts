@@ -1,3 +1,5 @@
+import { PromptTextSignature } from './workers/prompt-stream-worker';
+
 export enum Host {
     PerplexityAI = 'perplexity.ai',
     ChatGPT = 'chatgpt.com',
@@ -10,6 +12,9 @@ export type StartPayload = {
     text: string;
     mode?: 'Search' | 'Research' | 'Labs';
     outputFormat?: 'plain' | 'json' | 'markdown' | 'image';
+    newThread?: boolean;
+    streamChunks?: string[];
+    streamSignature?: PromptTextSignature;
 };
 
 export type ConnectState = 'connected' | 'connecting' | 'error' | 'disconnected'
@@ -18,4 +23,6 @@ export interface SessionPayload {
     apiPort: number
     socketPort: number
     tabId: number
+    workspaceId?: string
+    projectDir?: string
 }

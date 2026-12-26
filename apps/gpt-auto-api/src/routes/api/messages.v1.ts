@@ -1,11 +1,13 @@
 import { Router, Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { CommuteEvent } from 'interfaces';
-import { getWebsocketServerInstance } from '../../services/websocket';
-import { setupSSEResponse, writeAnthropicEvent } from '../../utils/sse';
+import { getWebsocketServerInstance, TabTargetFilter } from '../../services/websocket';
+import { setupSSEResponse, writeAnthropicEvent, startSSEKeepAlive } from '../../utils/sse';
 import { logClaudeMessage, logClaudeRequest } from '../../utils/claude-message-csv';
+import { stripClaudeAgentInitContext } from '../../services/context-compactor';
+import { resolveWorkspaceTarget } from '../../services/workspace-resolver';
 
-const messagesRouter = Router();
+const messagesRouter = Router({ mergeParams: true });
 
 interface AnthropicContentBlock {
   type: string;
@@ -155,12 +157,45 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
     return;
   }
 
+  const wsServer = getWebsocketServerInstance();
+  const messageTexts = messagesToLog
+    .filter((m) => m.messageIndex >= 0)
+    .map((m) => m.content);
+  const workspaceResolution = await resolveWorkspaceTarget({
+    req,
+    texts: [systemContent, ...messageTexts],
+  });
+  const targetFilter: TabTargetFilter | undefined = workspaceResolution.workspaceId
+    ? {
+        workspaceId: workspaceResolution.workspaceId,
+        ...(workspaceResolution.projectDir ? { projectDir: workspaceResolution.projectDir } : {}),
+        autoBindUnbound: true,
+      }
+    : undefined;
+  if (workspaceResolution.workspaceId) {
+    console.log(
+      `[Messages API] Resolved workspace='${workspaceResolution.workspaceId}' source=${workspaceResolution.source}${
+        workspaceResolution.detectedCwd ? ` cwd=${workspaceResolution.detectedCwd}` : ''
+      }${workspaceResolution.projectDir ? ` confirmed=${workspaceResolution.projectDir}` : ''}`,
+    );
+  }
+
   // The browser keeps the Claude conversation context. On the first request
   // for a browser connection it receives system (-1) + message 0; subsequent
   // requests only need the latest user message.
   const initialUserMsg = messages[0];
-  const initialUserText = initialUserMsg ? getContentText(initialUserMsg.content) : '';
-  const requestPayload = lastUserText || messages.map((msg) => `${msg.role}: ${getContentText(msg.content)}`).join('\n\n');
+  const rawInitialUserText = initialUserMsg ? getContentText(initialUserMsg.content) : '';
+  const initialUserText = stripClaudeAgentInitContext(rawInitialUserText);
+  const cleanedLastUserText = stripClaudeAgentInitContext(lastUserText);
+  const requestPayload =
+    cleanedLastUserText ||
+    messages
+      .map((msg) => {
+        const cleaned = stripClaudeAgentInitContext(getContentText(msg.content));
+        return cleaned ? `${msg.role}: ${cleaned}` : '';
+      })
+      .filter(Boolean)
+      .join('\n\n');
 
   // Request markdown format so browser extension extracts raw markdown for Claude CLI.
   // The WebSocket server decides whether the initial context is still needed
@@ -178,9 +213,9 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
     },
   };
 
-  const wsServer = getWebsocketServerInstance();
   let responseFinished = false;
   let prevTextLen = 0;
+  let stopKeepAlive: (() => void) | null = null;
 
   const writeRequestAnalysis = (status: string, responseLength: number) => {
     void logClaudeRequest({
@@ -208,6 +243,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
   const handleClientDisconnect = () => {
     if (!responseFinished) {
       responseFinished = true;
+      stopKeepAlive?.();
       wsServer.cancelRequest(uuid);
       writeRequestAnalysis('cancelled', prevTextLen);
     }
@@ -216,6 +252,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
 
   if (stream) {
     setupSSEResponse(res);
+    stopKeepAlive = startSSEKeepAlive(res);
 
     writeAnthropicEvent(res, 'message_start', {
       type: 'message_start',
@@ -258,6 +295,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
         }
       } else if (type === 'stop' && sourceUuid === uuid) {
         responseFinished = true;
+        stopKeepAlive?.();
         res.off('close', handleClientDisconnect);
         writeRequestAnalysis('completed', fullText.length);
 
@@ -299,6 +337,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
       console.error('[Messages API] Error processing WS callback:', errorMessage);
       if (!responseFinished) {
         responseFinished = true;
+        stopKeepAlive?.();
         res.off('close', handleClientDisconnect);
         writeRequestAnalysis('error', prevTextLen);
 
@@ -322,7 +361,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
         }
       }
     }
-  });
+  }, targetFilter);
 });
 
 export { messagesRouter };

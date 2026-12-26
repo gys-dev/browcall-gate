@@ -6,13 +6,19 @@ export class GatewayClient {
   private ws: WebSocket | null = null;
   private config: BridgeConfig;
   private processManager: LocalMcpProcessManager;
+  private contextRefresher?: () => string;
   private tools: McpTool[] = [];
   private isConnected = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
 
-  constructor(config: BridgeConfig, processManager: LocalMcpProcessManager) {
+  constructor(
+    config: BridgeConfig,
+    processManager: LocalMcpProcessManager,
+    contextRefresher?: () => string
+  ) {
     this.config = config;
     this.processManager = processManager;
+    this.contextRefresher = contextRefresher;
   }
 
   /**
@@ -33,11 +39,20 @@ export class GatewayClient {
     }
 
     console.log(`[GatewayClient] Connecting outbound to Gateway at ${this.config.gatewayUrl}...`);
-    this.ws = new WebSocket(this.config.gatewayUrl);
+    const gatewayToken = process.env.BROWCALL_GATEWAY_TOKEN;
+    const wsOptions = gatewayToken
+      ? { headers: { 'x-gateway-token': gatewayToken } }
+      : undefined;
+    this.ws = new WebSocket(this.config.gatewayUrl, wsOptions);
 
     this.ws.on('open', () => {
       this.isConnected = true;
       console.log(`[GatewayClient] Connected to Gateway! Registering bridgeId '${this.config.bridgeId}' (Workspace ID: '${this.config.workspaceId}')...`);
+
+      const freshContext = this.contextRefresher ? this.contextRefresher() : this.config.projectContext;
+      if (freshContext) {
+        this.config.projectContext = freshContext;
+      }
 
       // Send register message to Gateway
       const regMsg: GatewayWsMessage = {
@@ -46,6 +61,9 @@ export class GatewayClient {
         payload: {
           workspaceId: this.config.workspaceId,
           clientName: this.config.clientName || 'Local MCP Bridge',
+          projectDir: this.config.projectDir,
+          projectContext: this.config.projectContext,
+          authToken: gatewayToken,
           tools: this.tools,
         },
       };
@@ -72,6 +90,25 @@ export class GatewayClient {
             payload: responsePayload,
           };
           this.ws?.send(JSON.stringify(responseMsg));
+          return;
+        }
+
+        if (msg.type === 'refresh_context') {
+          const updatedContext = this.contextRefresher
+            ? this.contextRefresher()
+            : this.config.projectContext || '';
+          this.config.projectContext = updatedContext;
+          this.ws?.send(
+            JSON.stringify({
+              type: 'context_updated',
+              requestId: msg.requestId,
+              bridgeId: this.config.bridgeId,
+              payload: {
+                workspaceId: this.config.workspaceId,
+                projectContext: updatedContext,
+              },
+            })
+          );
           return;
         }
 

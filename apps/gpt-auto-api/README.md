@@ -5,8 +5,8 @@ GPT Auto API is the backend component of the GPT Inner Call project. It provides
 ## 🚀 Features
 
 - **Live SSE Streaming**: Dedicated `/sse`, `/v1/sse`, and `/v1/chat/sse` endpoints (`GET` & `POST`) for real-time delta streaming (`connected`, `delta`, `stop`, `error`).
-- **Claude Code & Anthropic Compatible**: Implements `POST /v1/messages` supporting Claude Code CLI (`ANTHROPIC_BASE_URL=http://localhost:8766`), per-connection `initialContext` caching, `json_schema` topic classifier fast-path, and CSV logging (`logs/claude-messages.csv`, `logs/claude-requests.csv`).
-- **OpenAI Compatible**: Implements `POST /v1/chat/completions` with streaming (`chat.completion.chunk`) and non-streaming JSON responses.
+- **Claude Code & Anthropic Compatible**: Implements `POST /v1/messages` (and workspace-scoped `POST /w/:workspaceId/v1/messages`) supporting Claude Code CLI (`ANTHROPIC_BASE_URL=http://localhost:8766`), automatic hybrid workspace resolution (`/w/:workspaceId` > `x-workspace-id` > `?workspaceId=` > extracted `cwd` bridge/slug), per-connection `initialContext` caching, `json_schema` topic classifier fast-path, and CSV logging (`logs/claude-messages.csv`, `logs/claude-requests.csv`).
+- **OpenAI Compatible**: Implements `POST /v1/chat/completions` (and `POST /w/:workspaceId/v1/chat/completions`) with streaming (`chat.completion.chunk`) and non-streaming JSON responses.
 - **Per-Connection WebSocket Queueing**: Manages multiple pinned browser tabs independently (`ConnectionState`), picks idle/least-busy tabs, queues concurrent requests per tab (`300ms` dispatch spacing, `300s` timeout), and enforces strict `uuid` correlation.
 - **Flexible Output**: Supports `markdown` (default), `plain`, and `json` output formats.
 

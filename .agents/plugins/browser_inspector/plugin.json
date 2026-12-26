@@ -1,4 +1,10 @@
 {
-  "name": "browcall",
-  "description": "Browcall browser tab HTML inspection and live CSS selector update tools via http://localhost:8766/mcp"
+  "name": "browser-inspector",
+  "displayName": "Browser Inspector",
+  "description": "Browcall browser tab HTML inspection and live CSS selector update tools via http://localhost:8766/mcp",
+  "suggestedPrompts": [
+    "List connected Browcall browser tabs and check selector health",
+    "Inspect live HTML on the active ChatGPT, Claude, Gemini, or Perplexity tab",
+    "Repair and hot-reload broken CSS selectors using browser_inspector"
+  ]
 }

@@ -33,7 +33,7 @@ function buildOverlayMarkup(): string {
             </div>
             <div class="hud-occupied-badge hud-hidden" id="hudOccupiedBadge">
                 <span class="hud-occupied-dot"></span>
-                <span>TASK RUNNING</span>
+                <span id="hudOccupiedLabel">TASK RUNNING</span>
             </div>
         </div>
     `;
@@ -134,9 +134,14 @@ export function updateStatus(
     updateCellValue(target, 'statusColumn', status.toUpperCase());
 }
 
-export function setOccupied(occupied: boolean) {
+export function setOccupied(occupied: boolean, label = 'TASK RUNNING') {
     const badge = document.getElementById('hudOccupiedBadge');
     if (!badge) return;
+
+    const labelEl = document.getElementById('hudOccupiedLabel') || badge.querySelector('span:last-child');
+    if (labelEl) {
+        labelEl.textContent = label;
+    }
 
     if (occupied) {
         badge.classList.remove('hud-hidden');

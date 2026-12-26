@@ -26,6 +26,17 @@ import {
     SelectorValue,
     validateSelectorValue,
 } from "../common/selectors";
+import {
+    ContextRotationConfig,
+    ContextSwitchMode,
+    DEFAULT_CONTEXT_ROTATION_CONFIG,
+    getContextRotationConfig,
+    HistoryScopeMode,
+    resetContextRotationConfig,
+    saveContextRotationConfig,
+    subscribeContextRotationConfig,
+} from "../common/context-rotation";
+import { SummaryHistoryPanel } from "../app-ui/components/SummaryHistoryPanel";
 
 const ALL_HOSTS: Host[] = [
     Host.ChatGPT,
@@ -62,11 +73,19 @@ export const OptionsApp: React.FC = () => {
     const [importOpen, setImportOpen] = useState(false);
     const [importText, setImportText] = useState("");
     const [developerMode, setDevModeState] = useState(false);
+    const [rotationConfig, setRotationConfig] = useState<ContextRotationConfig>({
+        ...DEFAULT_CONTEXT_ROTATION_CONFIG,
+    });
 
     useEffect(() => {
         void getDeveloperMode().then((enabled) => setDevModeState(enabled));
         return subscribeDeveloperMode((enabled) => setDevModeState(enabled));
     }, []);
+
+    useEffect(() => {
+        void getContextRotationConfig(selectedHost).then((cfg) => setRotationConfig(cfg));
+        return subscribeContextRotationConfig((cfg) => setRotationConfig(cfg), selectedHost);
+    }, [selectedHost]);
 
     const loadHostDrafts = useCallback(async (host: Host, knownOverrides?: SelectorOverridesByHost) => {
         const resolved = knownOverrides
@@ -600,6 +619,301 @@ export const OptionsApp: React.FC = () => {
                                 </div>
                             );
                         })}
+                    </div>
+                </section>
+
+                <section className="mt-6 bg-slate-900/60 border border-slate-800 rounded-xl p-4 flex flex-col gap-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h2 className="text-sm font-semibold text-slate-100">
+                                {PROVIDER_DISPLAY_NAMES[selectedHost]} Auto-Summary &amp; Context Limits
+                            </h2>
+                            <p className="text-xs text-slate-400">
+                                Per-provider batch &amp; history limits (default 3 turns, stays in current tab).{" "}
+                                {selectedHost !== Host.ChatGPT
+                                    ? "Saved for upcoming provider rotation support."
+                                    : "Batch 1 captures Project Info; subsequent batches update Current Task in-place."}
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={async () => {
+                                const reset = await resetContextRotationConfig(selectedHost);
+                                setRotationConfig(reset);
+                                setNotice({
+                                    type: "ok",
+                                    text: `Reset ${PROVIDER_DISPLAY_NAMES[selectedHost]} auto-summary defaults.`,
+                                });
+                            }}
+                            className="px-2.5 py-1 rounded bg-slate-950 hover:bg-slate-800 border border-slate-800 font-mono text-[10px] text-slate-300 cursor-pointer"
+                        >
+                            Reset {PROVIDER_DISPLAY_NAMES[selectedHost]} Defaults
+                        </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                        <label className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 cursor-pointer">
+                            <span className="text-slate-200">Enable Auto-Summary &amp; In-Tab Rotation</span>
+                            <input
+                                type="checkbox"
+                                checked={rotationConfig.enabled}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { enabled: e.target.checked },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                            />
+                        </label>
+
+                        <label className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 cursor-pointer">
+                            <span className="text-slate-200">Keep Full Plan &amp; History (No Truncate / No Skip)</span>
+                            <input
+                                type="checkbox"
+                                checked={rotationConfig.noTruncateHistory}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { noTruncateHistory: e.target.checked },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                            />
+                        </label>
+
+                        <label className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 cursor-pointer">
+                            <span className="text-slate-200">Clear History on User Disconnect</span>
+                            <input
+                                type="checkbox"
+                                checked={rotationConfig.clearHistoryOnDisconnect}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { clearHistoryOnDisconnect: e.target.checked },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                            />
+                        </label>
+
+                        <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                            <span className="text-[10px] font-mono uppercase text-slate-400">Default History Scope</span>
+                            <select
+                                value={rotationConfig.defaultHistoryScope}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { defaultHistoryScope: e.target.value as HistoryScopeMode },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                                className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                            >
+                                <option value="workspace">Workspace Based (Auto-Detected)</option>
+                                <option value="tab">Individual Tab ID</option>
+                            </select>
+                        </label>
+
+                        <label className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 cursor-pointer">
+                            <span className="text-slate-200">Force Reset on &ldquo;Context window full&rdquo; Popup</span>
+                            <input
+                                type="checkbox"
+                                checked={rotationConfig.forceSwitchOnPopup}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { forceSwitchOnPopup: e.target.checked },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                            />
+                        </label>
+
+                        <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                            <span className="text-[10px] font-mono uppercase text-slate-400">Switch Mode</span>
+                            <select
+                                value={rotationConfig.switchMode}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { switchMode: e.target.value as ContextSwitchMode },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                                className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                            >
+                                <option value="in_tab_new_chat">Stay in Current Tab (In-Tab New Chat)</option>
+                                <option value="new_chrome_tab">Open New Blank Chrome Tab (Auto-Pin)</option>
+                            </select>
+                        </label>
+
+                        <label className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 cursor-pointer">
+                            <span className="text-slate-200">Close Old Tab (New Chrome Tab Mode)</span>
+                            <input
+                                type="checkbox"
+                                disabled={rotationConfig.switchMode !== "new_chrome_tab"}
+                                checked={rotationConfig.closeOldTabOnSwitch}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { closeOldTabOnSwitch: e.target.checked },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                            />
+                        </label>
+
+                        <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                            <span className="text-[10px] font-mono uppercase text-slate-400">
+                                Auto-Summarize Every N Turns (Batch)
+                            </span>
+                            <input
+                                type="number"
+                                min={1}
+                                max={100}
+                                value={rotationConfig.summaryIntervalTurns}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { summaryIntervalTurns: Number(e.target.value) },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                                className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                            />
+                        </label>
+
+                        <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                            <span className="text-[10px] font-mono uppercase text-slate-400">Reach Timeout per Attempt (ms)</span>
+                            <input
+                                type="number"
+                                min={3000}
+                                max={90000}
+                                value={rotationConfig.reachTimeoutMs}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { reachTimeoutMs: Number(e.target.value) },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                                className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                            />
+                        </label>
+
+                        <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                            <span className="text-[10px] font-mono uppercase text-slate-400">
+                                Project Info Max Chars
+                            </span>
+                            <input
+                                type="number"
+                                min={400}
+                                max={3500}
+                                value={rotationConfig.projectInfoMaxChars}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { projectInfoMaxChars: Number(e.target.value) },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                                className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                            />
+                        </label>
+
+                        <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                            <span className="text-[10px] font-mono uppercase text-slate-400">
+                                Current Task Max Chars
+                            </span>
+                            <input
+                                type="number"
+                                min={400}
+                                max={4500}
+                                value={rotationConfig.currentTaskMaxChars}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { currentTaskMaxChars: Number(e.target.value) },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                                className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                            />
+                        </label>
+
+                        <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                            <span className="text-[10px] font-mono uppercase text-slate-400">
+                                Max History Reload Chars (Init Tab)
+                            </span>
+                            <input
+                                type="number"
+                                min={1000}
+                                max={7000}
+                                value={rotationConfig.maxReloadHistoryChars}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { maxReloadHistoryChars: Number(e.target.value) },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                                className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                            />
+                        </label>
+
+                        <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                            <span className="text-[10px] font-mono uppercase text-slate-400">
+                                Max System Prompt Chars on Reload
+                            </span>
+                            <input
+                                type="number"
+                                min={0}
+                                max={3000}
+                                value={rotationConfig.maxReloadSystemChars}
+                                onChange={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { maxReloadSystemChars: Number(e.target.value) },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                                className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
+                            />
+                        </label>
+
+                        <label className="flex flex-col gap-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 md:col-span-2">
+                            <span className="text-[10px] font-mono uppercase text-slate-400">
+                                Custom Initial Project Context Prompt (Optional)
+                            </span>
+                            <span className="text-[11px] text-slate-400">
+                                Appended alongside active MCP bridge project metadata on the first API turn when chat history is blank (capped on dispatch).
+                            </span>
+                            <textarea
+                                rows={3}
+                                value={rotationConfig.customInitialPrompt}
+                                onChange={(e) => {
+                                    const value = e.target.value;
+                                    setRotationConfig((prev) => ({
+                                        ...prev,
+                                        customInitialPrompt: value,
+                                    }));
+                                }}
+                                onBlur={async (e) => {
+                                    const next = await saveContextRotationConfig(
+                                        { customInitialPrompt: e.target.value },
+                                        selectedHost
+                                    );
+                                    setRotationConfig(next);
+                                }}
+                                placeholder="e.g. Always follow repo coding standards, run unit tests after edits..."
+                                className="bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-slate-100 font-mono text-xs focus:outline-none focus:border-cyan-500"
+                            />
+                        </label>
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-800">
+                        <SummaryHistoryPanel host={selectedHost} />
                     </div>
                 </section>
             </main>

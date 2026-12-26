@@ -1,10 +1,24 @@
 import { log, sleep } from '../../common/utils';
+import { setOccupied } from '../../common/dom';
 import { ContentAppAbstract } from '../content.abstract';
 import { Host, StartPayload } from '../../common/interface';
 import { DEFAULT_SELECTORS } from '../../common/selectors';
 import { DecoderPlain } from '../../common/html-decoder/decoder-plain';
 import { DecoderMarkdown } from '../../common/html-decoder/decoder-markdown';
 import { DecoderJson } from '../../common/html-decoder/decoder-json';
+import {
+    createTrailingThrottle,
+    readInputText,
+    resolveEditableInput,
+    submitAndVerify,
+} from '../common/dom-composer';
+
+const CLAUDE_LIMIT_PATTERNS = [
+    /exceed\s+(the\s+)?length\s+limit/i,
+    /hit\s+(the\s+)?maximum\s+length/i,
+    /message\s+limit\s+reached/i,
+    /conversation\s+is\s+too\s+long/i,
+];
 
 export class ClaudeContentApp extends ContentAppAbstract {
     readonly host = Host.Claude;
@@ -38,12 +52,21 @@ export class ClaudeContentApp extends ContentAppAbstract {
             .join(' ');
     }
 
+    private detectLimitBanner(): string | null {
+        for (const el of this.queryAll('contextLimitBanner')) {
+            const txt = (el.textContent || '').trim();
+            if (txt && CLAUDE_LIMIT_PATTERNS.some((re) => re.test(txt))) {
+                return txt.slice(0, 240);
+            }
+        }
+        return null;
+    }
+
     async extractResponseText(): Promise<{ text: string; citations: any[] }> {
         const responseEl = this.getLastResponse();
         if (!responseEl) return { text: '', citations: [] };
 
         const filteredEl = this.removeIgnoredClasses(responseEl?.cloneNode(true) as Element);
-        log("live view: ", filteredEl);
         switch (this.outputFormat) {
             case 'markdown':
                 return {
@@ -101,27 +124,6 @@ export class ClaudeContentApp extends ContentAppAbstract {
         // Claude chat mode is intentionally left unchanged for the first integration.
     }
 
-    private setInputValue(input: HTMLElement, text: string) {
-        input.focus();
-
-        document.execCommand('selectAll');
-        document.execCommand('delete');
-        document.execCommand('insertText', false, text);
-
-        input.dispatchEvent(new InputEvent('input', {
-            bubbles: true,
-            inputType: 'insertText',
-            data: text,
-        }));
-    }
-
-    private clickSubmit(): boolean {
-        const button = this.queryFirst('submitButton') as HTMLButtonElement | null;
-        if (!button || button.disabled) return false;
-        button.click();
-        return true;
-    }
-
     async start(payload: StartPayload): Promise<void> {
         this.stopped = false;
         this.outputFormat = payload.outputFormat || 'plain';
@@ -133,40 +135,85 @@ export class ClaudeContentApp extends ContentAppAbstract {
             return;
         }
 
-        this.setInputValue(input, payload.text);
-        await sleep(250);
-
-        if (!this.clickSubmit()) {
-            input.dispatchEvent(new KeyboardEvent('keydown', {
-                key: 'Enter',
-                code: 'Enter',
-                bubbles: true,
-                cancelable: true,
-            }));
+        const limitReason = this.detectLimitBanner();
+        if (limitReason) {
+            log('Claude limit banner detected before submit:', limitReason);
+            this.send({
+                type: 'stop',
+                data: { text: `api error: claude context limit reached (${limitReason})` },
+            });
+            this.finishTask();
+            return;
         }
 
-        await sleep(250);
-        this.observeClaudeResponse();
+        const previousCount = this.queryAll('responseArticle').length;
+        const previousLastEl = this.getLastResponse();
+
+        const submitted = await submitAndVerify({
+            getInput: () => this.getInput(),
+            submitSelectors: this.getSelectorList('submitButton'),
+            text: payload.text,
+            composerOptions: {
+                worker: this.promptStreamWorker,
+                streamChunks: payload.streamChunks,
+                streamSignature: payload.streamSignature,
+                extendTimeout: (extraMs) => this.extendTaskTimeout(extraMs),
+                onProgress: (label) => setOccupied(true, label),
+            },
+            hasSubmittedSignal: () => {
+                const current = resolveEditableInput(this.getInput());
+                const cleared = Boolean(current && readInputText(current).trim().length === 0);
+                const stopBtn = this.queryFirst('stopButton');
+                const streaming = Boolean(stopBtn && !(stopBtn as HTMLButtonElement).disabled);
+                const newCount = this.queryAll('responseArticle').length > previousCount;
+                const newLast = this.getLastResponse();
+                return cleared || streaming || newCount || Boolean(newLast && newLast !== previousLastEl);
+            },
+        });
+
+        setOccupied(true, 'TASK RUNNING');
+
+        if (!submitted) {
+            log('Claude prompt submission could not be verified');
+            this.send({ type: 'stop', data: { text: '' } });
+            this.finishTask();
+            return;
+        }
+
+        await sleep(200);
+        this.observeClaudeResponse(previousCount, previousLastEl);
     }
 
-    private observeClaudeResponse() {
+    private observeClaudeResponse(previousCount = 0, previousLastEl: Element | null = null) {
         let lastLen = 0;
         let stableChecks = 0;
+        let hasNewTurn = false;
+        let completionPending = false;
+        let completed = false;
 
-        this.observer?.disconnect();
-        super.observe(async () => {
-            // Claude may expose an assistant response while it is still executing
-            // tools. Ignore that intermediate content and wait for completion.
-            if (!this.isResponseComplete()) {
-                lastLen = 0;
-                stableChecks = 0;
+        const evaluate = async () => {
+            if (completed || completionPending) return;
+
+            const stopButton = this.queryFirst('stopButton');
+            const isGenerating = Boolean(stopButton && !(stopButton as HTMLButtonElement).disabled);
+            const currentCount = this.queryAll('responseArticle').length;
+            const currentLastEl = this.getLastResponse();
+
+            if (isGenerating || currentCount > previousCount || (currentLastEl && currentLastEl !== previousLastEl)) {
+                hasNewTurn = true;
+            }
+            if (isGenerating) {
+                this.extendTaskTimeout(120_000);
+            }
+
+            if (!hasNewTurn) {
                 return;
             }
 
+            // Stream throttled text deltas while generating so SSE clients receive live progress
             const data = await this.extractResponseText();
-            if (!data.text) return;
-
-            if (data.text.length > lastLen) {
+            if (data.text && data.text.length > lastLen) {
+                this.extendTaskTimeout(120_000);
                 lastLen = data.text.length;
                 stableChecks = 0;
                 this.send({
@@ -177,15 +224,25 @@ export class ClaudeContentApp extends ContentAppAbstract {
                         complete: false,
                     },
                 });
-            } else {
+            } else if (this.isResponseComplete()) {
                 stableChecks += 1;
             }
 
-            if (this.isResponseComplete() && stableChecks >= 4) {
-                await sleep(600);
+            if (this.isResponseComplete() && stableChecks >= 3) {
+                completionPending = true;
+                throttle.cancel();
+                await sleep(500);
+                if (!this.isResponseComplete()) {
+                    completionPending = false;
+                    stableChecks = 0;
+                    return;
+                }
                 const finalData = await this.extractResponseText();
-                if (!finalData.text) return;
-                log("finalText: ", finalData.text);
+                if (!finalData.text) {
+                    completionPending = false;
+                    return;
+                }
+                completed = true;
                 this.lastText = finalData.text;
                 this.observer?.disconnect();
 
@@ -205,6 +262,13 @@ export class ClaudeContentApp extends ContentAppAbstract {
 
                 this.finishTask();
             }
+        };
+
+        const throttle = createTrailingThrottle(evaluate, 120);
+        this.observer?.disconnect();
+        super.observe(() => {
+            throttle.trigger();
         });
+        throttle.trigger();
     }
 }

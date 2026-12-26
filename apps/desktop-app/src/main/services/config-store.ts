@@ -18,6 +18,87 @@ export function sanitizeWorkspaceId(folderPath: string): string {
   return sanitized || 'local_bridge';
 }
 
+function stripOuterQuotes(rawPath: string): string {
+  let trimmed = rawPath.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function resolveExistingCasePath(resolvedPath: string): string {
+  const parsed = path.parse(resolvedPath);
+  const root = parsed.root;
+  const rel = resolvedPath.slice(root.length);
+  if (!rel) return resolvedPath;
+
+  const segments = rel.split(/[/\\]+/).filter(Boolean);
+  let current = root;
+
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
+    let entries: string[] | null = null;
+    try {
+      entries = fs.readdirSync(current);
+    } catch {
+      entries = null;
+    }
+
+    if (entries) {
+      if (entries.includes(segment)) {
+        current = path.join(current, segment);
+        continue;
+      }
+
+      const lowerSegment = segment.toLowerCase();
+      const caseMatches = entries.filter((entry) => entry.toLowerCase() === lowerSegment);
+      if (caseMatches.length === 1) {
+        current = path.join(current, caseMatches[0]);
+        continue;
+      }
+
+      return path.join(current, ...segments.slice(i));
+    }
+
+    const candidate = path.join(current, segment);
+    if (fs.existsSync(candidate)) {
+      current = candidate;
+      continue;
+    }
+
+    return path.join(current, ...segments.slice(i));
+  }
+
+  return current;
+}
+
+export function resolveUserPath(
+  rawPath: string,
+  homeDir = os.homedir(),
+  cwd = process.cwd()
+): string {
+  const trimmed = stripOuterQuotes(rawPath);
+  let expanded: string;
+
+  if (trimmed === '~' || trimmed === '$HOME' || trimmed === '${HOME}') {
+    expanded = path.resolve(homeDir);
+  } else if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    expanded = path.resolve(homeDir, trimmed.slice(2));
+  } else if (trimmed.startsWith('$HOME/') || trimmed.startsWith('$HOME\\')) {
+    expanded = path.resolve(homeDir, trimmed.slice(6));
+  } else if (trimmed.startsWith('${HOME}/') || trimmed.startsWith('${HOME}\\')) {
+    expanded = path.resolve(homeDir, trimmed.slice(8));
+  } else {
+    expanded = path.resolve(cwd, trimmed);
+  }
+
+  return resolveExistingCasePath(expanded);
+}
+
 export function isValidPort(port: number): boolean {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
@@ -42,6 +123,28 @@ export function getDefaultConfig(): DesktopConfig {
       minimizeToTray: true,
       startMinimized: false,
     },
+  };
+}
+
+export function normalizeBridgeProfile(
+  bridge: BridgeProfile,
+  defaultGatewayWsPort = 8768,
+  homeDir = os.homedir()
+): BridgeProfile {
+  const resolvedProjectDir = resolveUserPath(bridge.projectDir, homeDir);
+  const normalizedId = bridge.id.trim() || sanitizeWorkspaceId(resolvedProjectDir);
+  return {
+    ...bridge,
+    id: normalizedId,
+    projectDir: resolvedProjectDir,
+    configPath: bridge.configPath?.trim()
+      ? resolveUserPath(bridge.configPath, homeDir)
+      : path.join(resolvedProjectDir, 'mcp-config.json'),
+    workspaceId: bridge.workspaceId.trim() || sanitizeWorkspaceId(resolvedProjectDir),
+    bridgeId:
+      bridge.bridgeId.trim() || bridge.workspaceId.trim() || sanitizeWorkspaceId(resolvedProjectDir),
+    clientName: bridge.clientName.trim() || `${bridge.workspaceId || normalizedId} Bridge`,
+    gatewayUrl: bridge.gatewayUrl.trim() || `ws://localhost:${defaultGatewayWsPort}`,
   };
 }
 
@@ -72,6 +175,10 @@ export class ConfigStore {
       const parsed = JSON.parse(raw) as Partial<DesktopConfig>;
       const defaults = getDefaultConfig();
 
+      const gateway = {
+        ...defaults.gateway,
+        ...(parsed.gateway || {}),
+      };
       return {
         cliPathOverride: parsed.cliPathOverride || undefined,
         nodePathOverride: parsed.nodePathOverride || undefined,
@@ -79,11 +186,10 @@ export class ConfigStore {
           ...defaults.api,
           ...(parsed.api || {}),
         },
-        gateway: {
-          ...defaults.gateway,
-          ...(parsed.gateway || {}),
-        },
-        bridges: Array.isArray(parsed.bridges) ? parsed.bridges : [],
+        gateway,
+        bridges: Array.isArray(parsed.bridges)
+          ? parsed.bridges.map((b) => normalizeBridgeProfile(b, gateway.wsPort))
+          : [],
         app: {
           ...defaults.app,
           ...(parsed.app || {}),
@@ -108,21 +214,13 @@ export class ConfigStore {
     return config;
   }
 
+  public normalizeBridge(bridge: BridgeProfile, defaultGatewayWsPort = 8768): BridgeProfile {
+    return normalizeBridgeProfile(bridge, defaultGatewayWsPort);
+  }
+
   public upsertBridge(bridge: BridgeProfile): DesktopConfig {
     const config = this.load();
-    const normalizedId = bridge.id.trim() || sanitizeWorkspaceId(bridge.projectDir);
-    const entry: BridgeProfile = {
-      ...bridge,
-      id: normalizedId,
-      projectDir: path.resolve(bridge.projectDir),
-      configPath: bridge.configPath
-        ? path.resolve(bridge.configPath)
-        : path.join(path.resolve(bridge.projectDir), 'mcp-config.json'),
-      workspaceId: bridge.workspaceId.trim() || sanitizeWorkspaceId(bridge.projectDir),
-      bridgeId: bridge.bridgeId.trim() || bridge.workspaceId.trim() || sanitizeWorkspaceId(bridge.projectDir),
-      clientName: bridge.clientName.trim() || `${bridge.workspaceId || normalizedId} Bridge`,
-      gatewayUrl: bridge.gatewayUrl.trim() || `ws://localhost:${config.gateway.wsPort}`,
-    };
+    const entry = this.normalizeBridge(bridge, config.gateway.wsPort);
 
     const existingIdx = config.bridges.findIndex((b) => b.id === entry.id);
     if (existingIdx >= 0) {
@@ -141,7 +239,7 @@ export class ConfigStore {
   }
 
   public readBridgeMcpConfig(configPath: string): { exists: boolean; content: string } {
-    const resolved = path.resolve(configPath);
+    const resolved = resolveUserPath(configPath);
     if (!fs.existsSync(resolved)) {
       return { exists: false, content: '' };
     }
@@ -153,7 +251,7 @@ export class ConfigStore {
 
   public writeBridgeMcpConfig(configPath: string, rawJson: string): void {
     const parsed = JSON.parse(rawJson);
-    const resolved = path.resolve(configPath);
+    const resolved = resolveUserPath(configPath);
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
     fs.writeFileSync(resolved, JSON.stringify(parsed, null, 2), 'utf8');
   }

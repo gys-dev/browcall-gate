@@ -21,8 +21,10 @@ router.use('/v1/sse', sseRouter);
 
 // Anthropic Messages API (Claude Code)
 router.use('/v1/messages', messagesRouter);
+router.use('/w/:workspaceId/v1/messages', messagesRouter);
 
 // OpenAI Chat Completions API & /v1/chat/sse
 router.use('/v1/chat', chatRouter);
+router.use('/w/:workspaceId/v1/chat', chatRouter);
 
 export default router;

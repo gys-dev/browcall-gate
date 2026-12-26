@@ -14,6 +14,8 @@ export interface BrowcallDesktopApi {
   restartService: (id: string) => Promise<DesktopSnapshot>;
   startAll: () => Promise<DesktopSnapshot>;
   stopAll: () => Promise<DesktopSnapshot>;
+  generateGatewayNgrokUrl: (options?: { regenerate?: boolean }) => Promise<DesktopSnapshot>;
+  stopGatewayNgrokTunnel: () => Promise<DesktopSnapshot>;
 
   upsertBridge: (
     bridge: BridgeProfile,

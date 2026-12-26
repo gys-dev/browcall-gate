@@ -10,6 +10,9 @@ const api: BrowcallDesktopApi = {
   restartService: (id: string) => ipcRenderer.invoke('browcall:restartService', id),
   startAll: () => ipcRenderer.invoke('browcall:startAll'),
   stopAll: () => ipcRenderer.invoke('browcall:stopAll'),
+  generateGatewayNgrokUrl: (options?: { regenerate?: boolean }) =>
+    ipcRenderer.invoke('browcall:generateGatewayNgrokUrl', options),
+  stopGatewayNgrokTunnel: () => ipcRenderer.invoke('browcall:stopGatewayNgrokTunnel'),
 
   upsertBridge: (bridge: BridgeProfile, options?: { generateConfig?: boolean }) =>
     ipcRenderer.invoke('browcall:upsertBridge', bridge, options),

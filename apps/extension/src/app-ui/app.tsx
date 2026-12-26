@@ -6,6 +6,8 @@ import { useSession } from "./hooks/useSession";
 import { useEventWindow } from "./hooks/useEventWindow";
 import { UnsupportedPage } from "./components/UnsupportedPage";
 import { DeveloperTab } from "./components/DeveloperTab";
+import { SummaryHistoryPanel } from "./components/SummaryHistoryPanel";
+import { SettingsPanel } from "./components/SettingsPanel";
 import { Host } from "../common/interface";
 import { getApp } from "../common/utils";
 import {
@@ -14,7 +16,7 @@ import {
   subscribeDeveloperMode,
 } from "../common/developer-mode";
 
-type PopupTab = "session" | "developer";
+type PopupTab = "session" | "history" | "developer" | "settings";
 
 export function App() {
   const [session] = useSession();
@@ -23,6 +25,7 @@ export function App() {
   const [isUnsupportPage, setUnsupportPage] = useState(false);
   const [developerMode, setDevModeState] = useState(false);
   const [activeTab, setActiveTab] = useState<PopupTab>("session");
+  const [lastMainTab, setLastMainTab] = useState<Exclude<PopupTab, "settings">>("session");
 
   useEffect(() => {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
@@ -49,15 +52,28 @@ export function App() {
     return subscribeDeveloperMode((enabled) => {
       setDevModeState(enabled);
       if (!enabled) {
-        setActiveTab("session");
+        setActiveTab((prev) => (prev === "developer" ? "session" : prev));
       }
     });
   }, []);
 
+  const openTab = (next: Exclude<PopupTab, "settings">) => {
+    setLastMainTab(next);
+    setActiveTab(next);
+  };
+
+  const toggleSettings = () => {
+    if (activeTab === "settings") {
+      setActiveTab(lastMainTab);
+    } else {
+      setActiveTab("settings");
+    }
+  };
+
   const toggleDeveloperMode = async () => {
     const next = !developerMode;
     setDevModeState(next);
-    setActiveTab(next ? "developer" : "session");
+    openTab(next ? "developer" : "session");
     await setDeveloperMode(next);
   };
 
@@ -98,7 +114,7 @@ export function App() {
     : "STANDBY";
 
   return (
-    <div className="min-w-[320px] bg-slate-950 border border-slate-800 text-slate-100 p-4 rounded-xl shadow-2xl">
+    <div className="w-[380px] min-w-[380px] max-w-[380px] overflow-x-hidden bg-slate-950 border border-slate-800 text-slate-100 p-4 rounded-xl shadow-2xl">
       <div className="flex items-center justify-between pb-3 border-b border-slate-800/80 mb-3">
         <div className="flex items-center gap-2">
           <div className={`w-2.5 h-2.5 rounded-full ${statusDotClass}`}></div>
@@ -107,6 +123,30 @@ export function App() {
           </span>
         </div>
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={toggleSettings}
+            title="Settings"
+            aria-label="Open Settings"
+            className={`p-1 rounded border cursor-pointer transition-colors ${
+              activeTab === "settings"
+                ? "bg-cyan-950/60 border-cyan-700/70 text-cyan-300"
+                : "bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="w-3.5 h-3.5"
+            >
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.42 1.09H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
           <button
             type="button"
             onClick={toggleDeveloperMode}
@@ -125,11 +165,11 @@ export function App() {
         </div>
       </div>
 
-      {developerMode && (
-        <div className="grid grid-cols-2 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 mb-3">
+      {activeTab !== "settings" && (
+        <div className={`grid ${developerMode ? "grid-cols-3" : "grid-cols-2"} gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 mb-3`}>
           <button
             type="button"
-            onClick={() => setActiveTab("session")}
+            onClick={() => openTab("session")}
             className={`py-1 rounded text-[10px] font-mono uppercase tracking-wider cursor-pointer ${
               activeTab === "session"
                 ? "bg-slate-800 text-slate-100 font-semibold"
@@ -140,32 +180,62 @@ export function App() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab("developer")}
+            onClick={() => openTab("history")}
             className={`py-1 rounded text-[10px] font-mono uppercase tracking-wider cursor-pointer ${
-              activeTab === "developer"
-                ? "bg-cyan-500/20 text-cyan-300 font-semibold"
+              activeTab === "history"
+                ? "bg-emerald-500/20 text-emerald-300 font-semibold"
                 : "text-slate-400 hover:text-slate-200"
             }`}
           >
-            Developer
+            History
           </button>
+          {developerMode && (
+            <button
+              type="button"
+              onClick={() => openTab("developer")}
+              className={`py-1 rounded text-[10px] font-mono uppercase tracking-wider cursor-pointer ${
+                activeTab === "developer"
+                  ? "bg-cyan-500/20 text-cyan-300 font-semibold"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Developer
+            </button>
+          )}
         </div>
       )}
 
-      {developerMode && activeTab === "developer" ? (
-        <DeveloperTab
-          host={activeHost}
-          tabId={typeof tabId === "number" ? tabId : undefined}
-          session={session}
-          onDisableDevMode={toggleDeveloperMode}
-        />
-      ) : isUnsupportPage ? (
-        <UnsupportedPage />
-      ) : session ? (
-        <Disconnect session={session} onDisconnect={disconnect} />
-      ) : (
-        <PortSettingsForm onSubmit={handleSubmit} />
-      )}
+      <div className="min-w-0 w-full">
+        {activeTab === "settings" ? (
+          <SettingsPanel
+            activeHost={activeHost}
+            tabId={typeof tabId === "number" ? tabId : undefined}
+            session={session}
+            onBack={() => setActiveTab(lastMainTab)}
+          />
+        ) : activeTab === "history" ? (
+          <SummaryHistoryPanel
+            compact
+            host={activeHost}
+            tabId={typeof tabId === "number" ? tabId : undefined}
+            workspaceId={session?.workspaceId}
+            apiPort={session?.apiPort}
+          />
+        ) : developerMode && activeTab === "developer" ? (
+          <DeveloperTab
+            host={activeHost}
+            tabId={typeof tabId === "number" ? tabId : undefined}
+            session={session}
+            onDisableDevMode={toggleDeveloperMode}
+          />
+        ) : isUnsupportPage ? (
+          <UnsupportedPage />
+        ) : session ? (
+          <Disconnect session={session} host={activeHost} onDisconnect={disconnect} />
+        ) : (
+          <PortSettingsForm onSubmit={handleSubmit} />
+        )}
+      </div>
     </div>
   );
 }

@@ -21,11 +21,15 @@ export function startServer(port?: number) {
 
   app.use(apiRoutes);
 
-  return app.listen(actualPort, () => {
+  const server = app.listen(actualPort, () => {
     console.log(
       `Server running at http://localhost:${actualPort}/v1/chat/completions`
     );
   });
+  // Disable Node's default 5-minute requestTimeout so long-running SSE streams
+  // wait for the browser chat UI to finish instead of interrupting mid-response.
+  server.requestTimeout = 0;
+  return server;
 }
 
 /**

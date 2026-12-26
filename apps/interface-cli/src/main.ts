@@ -6,6 +6,7 @@ import * as readline from 'readline';
 import {
   buildMcpConfigObject,
   parseCliArgs,
+  resolveUserPath,
   sanitizeWorkspaceId,
 } from './cli-helpers';
 
@@ -110,7 +111,7 @@ function generateMcpConfigFromTemplate(
   outputConfigPath?: string,
   overrides: { workspaceId?: string; bridgeId?: string; clientName?: string; gatewayUrl?: string } = {}
 ): string {
-  const resolvedProjectDir = path.resolve(projectDir);
+  const resolvedProjectDir = resolveUserPath(projectDir);
   if (!fs.existsSync(resolvedProjectDir)) {
     fs.mkdirSync(resolvedProjectDir, { recursive: true });
   }
@@ -130,7 +131,9 @@ function generateMcpConfigFromTemplate(
   }
 
   const configData = buildMcpConfigObject(templateRaw, resolvedProjectDir, wsPort, overrides);
-  const targetFile = outputConfigPath || path.join(resolvedProjectDir, 'mcp-config.json');
+  const targetFile = outputConfigPath
+    ? resolveUserPath(outputConfigPath)
+    : path.join(resolvedProjectDir, 'mcp-config.json');
   const targetDir = path.dirname(targetFile);
   if (!fs.existsSync(targetDir)) {
     fs.mkdirSync(targetDir, { recursive: true });
@@ -340,7 +343,9 @@ function startService(
       serviceSpecificEnv['BRIDGE_CONFIG_PATH'] = customEnv['BRIDGE_CONFIG_PATH'];
       extraArgs.push('--config', customEnv['BRIDGE_CONFIG_PATH']);
     }
-    const targetProjectDir = customEnv['PROJECT_DIR'] || process.cwd();
+    const targetProjectDir = customEnv['PROJECT_DIR']
+      ? resolveUserPath(customEnv['PROJECT_DIR'])
+      : process.cwd();
     const wsId = sanitizeWorkspaceId(targetProjectDir);
     if (customEnv['WORKSPACE_ID']) {
       serviceSpecificEnv['WORKSPACE_ID'] = customEnv['WORKSPACE_ID'];
@@ -675,16 +680,16 @@ ${COLOR_CYAN}${COLOR_BOLD}=====================================================$
 function printHelp() {
   printHeader();
   console.log(`
-${COLOR_BOLD}USAGE:${COLOR_RESET}
-  browcall [command] [options]
-  interface-cli [command] [options]
+  ${COLOR_BOLD}USAGE:${COLOR_RESET}
+  browcall [command] [path] [options]
+  interface-cli [command] [path] [options]
 
 ${COLOR_BOLD}COMMANDS:${COLOR_RESET}
-  ${COLOR_GREEN}start [services...]${COLOR_RESET}    Start specified backend components or all if none given.
+  ${COLOR_GREEN}start [services...] [path]${COLOR_RESET} Start specified backend components or all if none given.
                          Valid services: ${COLOR_CYAN}gpt-auto-api${COLOR_RESET}, ${COLOR_MAGENTA}mcp-gateway${COLOR_RESET}, ${COLOR_GREEN}local-mcp-bridge${COLOR_RESET}
   ${COLOR_GREEN}status${COLOR_RESET}                 Show build and running status of all services (--json supported).
   ${COLOR_GREEN}interactive${COLOR_RESET}            Launch interactive wizard interface with port & project prompts.
-  ${COLOR_GREEN}generate-config${COLOR_RESET}        Generate mcp-config.json from template for a target project.
+  ${COLOR_GREEN}generate-config [path]${COLOR_RESET} Generate mcp-config.json from template for a target project.
   ${COLOR_GREEN}kill / stop${COLOR_RESET}            Kill running Browcall processes (or targeted service / --config).
   ${COLOR_GREEN}help${COLOR_RESET}                   Display this help message.
 
@@ -694,8 +699,8 @@ ${COLOR_BOLD}OPTIONS:${COLOR_RESET}
   ${COLOR_YELLOW}--gateway${COLOR_RESET}              Start mcp-gateway service.
   ${COLOR_YELLOW}--bridge${COLOR_RESET}               Start local-mcp-bridge service.
   ${COLOR_YELLOW}--no-kill-others${COLOR_RESET}       Do not kill sibling services or overwrite existing configs; propagate child exit code.
-  ${COLOR_YELLOW}--project-dir <path>${COLOR_RESET}   Target project directory (default: ${process.cwd()}).
-  ${COLOR_YELLOW}--config <path>${COLOR_RESET}        Explicit path to mcp-config.json for local-mcp-bridge.
+  ${COLOR_YELLOW}--project-dir, -p <path>${COLOR_RESET} Target project directory (supports ~, relative, = syntax; default: ${process.cwd()}).
+  ${COLOR_YELLOW}--config, -c <path>${COLOR_RESET}    Explicit path to mcp-config.json for local-mcp-bridge.
   ${COLOR_YELLOW}--workspace-id <id>${COLOR_RESET}    Override workspaceId for local-mcp-bridge.
   ${COLOR_YELLOW}--bridge-id <id>${COLOR_RESET}       Override bridgeId for local-mcp-bridge.
   ${COLOR_YELLOW}--client-name <name>${COLOR_RESET}   Override clientName when generating mcp-config.json.
@@ -736,7 +741,11 @@ async function runInteractiveMode(options: Record<string, string>) {
 
   console.log(`${COLOR_BOLD}--- Configuration Wizard ---${COLOR_RESET}\n`);
 
-  const projectDir = await promptQuestion('Enter target project execution directory', options['PROJECT_DIR'] || process.cwd());
+  const rawProjectDir = await promptQuestion(
+    'Enter target project execution directory',
+    options['PROJECT_DIR'] ? resolveUserPath(options['PROJECT_DIR']) : process.cwd()
+  );
+  const projectDir = resolveUserPath(rawProjectDir);
   const apiHttpPort = await promptQuestion('Enter GPT Auto API HTTP Port', options['PORT'] || '8766');
   const apiWsPort = await promptQuestion('Enter GPT Auto API Browser WebSocket Port', options['WS_PORT_API'] || '8765');
   const gatewayHttpPort = await promptQuestion('Enter MCP Gateway HTTP Port', options['PORT_GATEWAY'] || '8767');
@@ -763,6 +772,11 @@ async function runInteractiveMode(options: Record<string, string>) {
   if (genConfig.toLowerCase().startsWith('y')) {
     const configPath = generateMcpConfigFromTemplate(projectDir, gatewayWsPort);
     options['BRIDGE_CONFIG_PATH'] = configPath;
+  } else if (!options['BRIDGE_CONFIG_PATH']) {
+    const candidateConfig = path.join(projectDir, 'mcp-config.json');
+    if (fs.existsSync(candidateConfig)) {
+      options['BRIDGE_CONFIG_PATH'] = candidateConfig;
+    }
   }
 
   while (true) {
@@ -862,6 +876,8 @@ async function main() {
     shouldGenerateConfig,
     targetProjectDir,
     explicitConfigPath,
+    hasExplicitTargetPath,
+    unknownArgs,
     noKillOthers,
     jsonOutput,
     showHelp,
@@ -888,10 +904,13 @@ async function main() {
 
   if (command === 'kill' || command === 'stop' || command === 'kill-previous') {
     printHeader();
-    if (requestedServices.length > 0 || explicitConfigPath) {
+    const stopConfigPath =
+      explicitConfigPath ||
+      (hasExplicitTargetPath ? path.join(resolveUserPath(targetProjectDir), 'mcp-config.json') : undefined);
+    if (requestedServices.length > 0 || stopConfigPath) {
       const targets = requestedServices.length > 0 ? requestedServices : ['local-mcp-bridge'];
       for (const svc of targets) {
-        killPreviousServiceProcesses(svc, explicitConfigPath);
+        killPreviousServiceProcesses(svc, stopConfigPath);
       }
       console.log(`${COLOR_GREEN}${COLOR_BOLD}✅ Stopped requested Browcall service(s).${COLOR_RESET}\n`);
     } else {
@@ -912,15 +931,22 @@ async function main() {
     return;
   }
 
-  if (command === 'start' || requestedServices.length > 0 || shouldGenerateConfig) {
+  if (
+    (command === 'start' ||
+      requestedServices.length > 0 ||
+      shouldGenerateConfig ||
+      hasExplicitTargetPath) &&
+    (command === 'start' || unknownArgs.length === 0)
+  ) {
     printHeader();
 
     const toStart =
       requestedServices.length > 0 ? Array.from(new Set(requestedServices)) : Object.keys(SERVICES);
 
     const wsPort = options['WS_PORT'] || '8768';
-    const resolvedConfigPath =
-      explicitConfigPath || path.join(path.resolve(targetProjectDir), 'mcp-config.json');
+    const resolvedConfigPath = explicitConfigPath
+      ? resolveUserPath(explicitConfigPath)
+      : path.join(resolveUserPath(targetProjectDir), 'mcp-config.json');
 
     const needsBridge = toStart.includes('local-mcp-bridge');
     if (shouldGenerateConfig || (needsBridge && !fs.existsSync(resolvedConfigPath))) {

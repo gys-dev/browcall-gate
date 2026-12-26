@@ -12,11 +12,19 @@ export class WSSingleton {
   private static port = 8765;
 
   static getSocket(): WebSocket {
-    if (!this.sharedSocket || this.sharedSocket.readyState === WebSocket.CLOSED) {
+    if (
+      !this.sharedSocket ||
+      this.sharedSocket.readyState === WebSocket.CLOSED ||
+      this.sharedSocket.readyState === WebSocket.CLOSING
+    ) {
       const urlSocket = `ws://localhost:${WSSingleton.port}`;
       this.sharedSocket = new WebSocket(urlSocket);
     }
     return this.sharedSocket;
+  }
+
+  static getPort(): number {
+    return WSSingleton.port;
   }
 
   static setSingletonPort(port: number) {

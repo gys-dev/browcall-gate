@@ -1,10 +1,17 @@
 import { log, sleep } from '../../common/utils';
+import { setOccupied } from '../../common/dom';
 import { ContentAppAbstract } from '../content.abstract';
 import { Host, StartPayload } from '../../common/interface';
 import { DEFAULT_SELECTORS } from '../../common/selectors';
 import { DecoderPlain } from '../../common/html-decoder/decoder-plain';
 import { DecoderMarkdown } from '../../common/html-decoder/decoder-markdown';
 import { DecoderJson } from '../../common/html-decoder/decoder-json';
+import {
+    createTrailingThrottle,
+    readInputText,
+    resolveEditableInput,
+    submitAndVerify,
+} from '../common/dom-composer';
 
 export class GeminiContentApp extends ContentAppAbstract {
     readonly host = Host.Gemini;
@@ -67,57 +74,104 @@ export class GeminiContentApp extends ContentAppAbstract {
 
     isResponseComplete(): boolean {
         const composingState = this.queryFirst('composingState');
-        if (!composingState) {
+        if (composingState) {
+            return false;
+        }
+        const lastResponse = this.getLastResponse();
+        if (!lastResponse) return false;
+
+        const container = lastResponse.closest('model-response') || lastResponse.parentElement;
+        const completeSel = this.getSelector('completeIndicators');
+        if (completeSel && container?.querySelector(completeSel)) {
             return true;
         }
-        return false;
+        return Boolean((lastResponse.textContent || '').trim());
     }
 
     async setMode(_mode: any): Promise<void> {
-        // TODO: Implement mode switching if Gemini UI supports it
-        // Otherwise, leave as a no-op
+        // Mode switching not used for Gemini.
+    }
+
+    private getInput(): HTMLElement | null {
+        return (this.queryFirst('input') || this.queryFirst('inputP')) as HTMLElement | null;
     }
 
     async start(payload: StartPayload): Promise<void> {
         const { text, outputFormat } = payload;
+        this.stopped = false;
         this.outputFormat = outputFormat || 'plain';
-        const inputEl = (this.queryFirst('inputP') || this.queryFirst('input')) as HTMLElement | null;
 
-        if (!inputEl) {
+        if (!this.getInput()) {
             log('Gemini input not found');
             this.finishTask();
             return;
         }
 
-        inputEl.textContent = text;
-        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-        await sleep(500); // slight delay to ensure input is registered
+        const previousCount = this.queryAll('response').length;
+        const previousLastEl = this.getLastResponse() || null;
 
-        const submitBtn = this.queryFirst('composingBtn') as HTMLButtonElement | null;
-        log("submit", submitBtn);
-        if (submitBtn) {
-            submitBtn.click();
-        } else {
-            inputEl.dispatchEvent(new KeyboardEvent('keydown', {
-                key: 'Enter',
-                code: 'Enter',
-                bubbles: true,
-                cancelable: true,
-            }));
+        const submitted = await submitAndVerify({
+            getInput: () => this.getInput(),
+            submitSelectors: this.getSelectorList('composingBtn'),
+            text,
+            composerOptions: {
+                worker: this.promptStreamWorker,
+                streamChunks: payload.streamChunks,
+                streamSignature: payload.streamSignature,
+                extendTimeout: (extraMs) => this.extendTaskTimeout(extraMs),
+                onProgress: (label) => setOccupied(true, label),
+            },
+            hasSubmittedSignal: () => {
+                const current = resolveEditableInput(this.getInput());
+                const cleared = Boolean(current && readInputText(current).trim().length === 0);
+                const streaming = Boolean(this.queryFirst('composingState'));
+                const newCount = this.queryAll('response').length > previousCount;
+                const newLast = this.getLastResponse() || null;
+                return cleared || streaming || newCount || Boolean(newLast && newLast !== previousLastEl);
+            },
+        });
+
+        setOccupied(true, 'TASK RUNNING');
+
+        if (!submitted) {
+            log('Gemini prompt submission could not be verified');
+            this.send({ type: 'stop', data: { text: '' } });
+            this.finishTask();
+            return;
         }
+
         log("Started observing Gemini response...");
         await sleep(200);
-        this.observe();
+        this.observeGeminiResponse(previousCount, previousLastEl);
     }
 
-    observe() {
+    private observeGeminiResponse(previousCount = 0, previousLastEl: Element | null = null) {
         let lastLen = 0;
-        this.observer?.disconnect();
-        super.observe(async (_, observerInstance) => {
-            const data = await this.extractResponseText();
+        let stableChecks = 0;
+        let hasNewTurn = false;
+        let completionPending = false;
+        let completed = false;
 
+        const evaluate = async () => {
+            if (completed || completionPending) return;
+
+            const composing = Boolean(this.queryFirst('composingState'));
+            const currentCount = this.queryAll('response').length;
+            const currentLastEl = this.getLastResponse() || null;
+
+            if (composing || currentCount > previousCount || (currentLastEl && currentLastEl !== previousLastEl)) {
+                hasNewTurn = true;
+            }
+            if (composing) {
+                this.extendTaskTimeout(120_000);
+            }
+            if (!hasNewTurn) return;
+
+            const data = await this.extractResponseText();
             if (data.text.length > lastLen) {
+                this.extendTaskTimeout(120_000);
                 lastLen = data.text.length;
+                stableChecks = 0;
                 this.send({
                     type: 'answer',
                     data: {
@@ -125,25 +179,56 @@ export class GeminiContentApp extends ContentAppAbstract {
                         complete: false,
                     }
                 });
+            } else if (!composing && data.text.length > 0) {
+                stableChecks += 1;
             }
 
-            if (this.isResponseComplete()) {
-                await sleep(500); // ensure all data is captured
-                const data = await this.extractResponseText();
+            if (this.isResponseComplete() && stableChecks >= 3) {
+                completionPending = true;
+                throttle.cancel();
+                await sleep(500);
+                if (!this.isResponseComplete()) {
+                    completionPending = false;
+                    stableChecks = 0;
+                    return;
+                }
+                const finalData = await this.extractResponseText();
+                if (finalData.text.length > data.text.length) {
+                    lastLen = finalData.text.length;
+                    this.extendTaskTimeout(120_000);
+                    this.send({
+                        type: 'answer',
+                        data: {
+                            text: finalData.text,
+                            complete: false,
+                        }
+                    });
+                    completionPending = false;
+                    stableChecks = 0;
+                    return;
+                }
+                completed = true;
                 this.send({
                     type: 'answer',
                     data: {
-                        text: data.text,
+                        text: finalData.text,
                         complete: true,
                     }
                 });
 
                 this.send({ type: 'stop' });
-                this.lastText = data.text;
-                observerInstance?.disconnect();
+                this.lastText = finalData.text;
+                this.observer?.disconnect();
                 this.finishTask();
             }
+        };
+
+        const throttle = createTrailingThrottle(evaluate, 120);
+        this.observer?.disconnect();
+        super.observe(() => {
+            throttle.trigger();
         });
+        throttle.trigger();
     }
 
     protected connect() {

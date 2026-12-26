@@ -13,8 +13,8 @@
 ## Provider-Specific Coupling Notes
 
 ### ChatGPT (`chatgpt.com`) — `OpenAIContentApp`
-- `response`: `getLastResponse()` takes the last matched element. `[data-chatgpt-assistant-response]` wraps each assistant reply; its `parentElement.parentElement` is the turn activity container holding `.turn-action-controls`.
-- `lastNode`: `isResponseComplete()` queries `lastNode` inside `responseEl.parentElement.parentElement`. Scope to `.turn-action-controls [aria-label="Copy"], .turn-action-controls [data-state="closed"]` so code-block buttons (`[data-state="closed"]`) do not falsely signal completion mid-stream.
+- `response`: `getLastResponse()` takes the last matched element. `[data-chatgpt-assistant-response]` wraps each assistant reply inside `[data-talvt-turn-state] > [data-turn-transcript="live"] > .l0nj51Mb > [data-transcript-key^="assistant-message"] > .BQZwFn7g`.
+- `lastNode`: `isResponseComplete()` resolves the turn root via `closest('[data-talvt-turn-state], [data-testid^="conversation-turn-"], article')` (plus `parentElement.parentElement` fallback), requires `data-talvt-turn-state === "complete"` when present, and searches `.turn-action-controls` outside user-message containers (`[aria-label="Copy"]`, `[data-state="closed"]`). Scope `lastNode` to `.turn-action-controls [aria-label="Copy"], .turn-action-controls [data-state="closed"]` so code-block buttons (`[data-state="closed"]`) do not falsely signal completion mid-stream.
 - `ignoreClasses`: Must strip `h4[data-conversation-role="assistant"], .sr-only` and code-block sticky headers (`.sticky.select-none`).
 - Composer: `form[data-chatgpt-composer]` contains `div[role="textbox"][contenteditable="true"][aria-label="Ask ChatGPT"]` and `button[type="submit"][aria-label="Send"]`.
 
