@@ -1,4 +1,4 @@
-import { showOverlay, updateStatus } from "./common/dom";
+import { showOverlay, updateStatus, updateWorkspace } from "./common/dom";
 import { ConnectState, Host, SessionPayload } from "./common/interface";
 import { getApp, log } from "./common/utils";
 import { WSSingleton } from "./common/ws-singleton";
@@ -77,7 +77,8 @@ const onMessageSessionReceive = (eventMessage: MessageEvent, payload: Record<str
                     : undefined;
             log("register sugeest", { tabId, assignedWorkspaceId, assignedProjectDir })
             log("send event to background to register session")
-            app?.setBoundWorkspaceId(assignedWorkspaceId);
+            app?.setBoundWorkspaceId(assignedWorkspaceId, assignedProjectDir);
+            updateWorkspace(assignedWorkspaceId, assignedProjectDir);
             chrome.runtime.sendMessage({
                 source: ConnectWindowEnum.NewSession,
                 payload: {
@@ -197,6 +198,7 @@ function connect(connectProps: SessionPayload, options: { freshSession?: boolean
 
         currentSocket.addEventListener('close', (event) => {
             showOverlay(false)
+            updateWorkspace(undefined)
             app?.abortActiveTasks();
             log("On connect close", event)
         });

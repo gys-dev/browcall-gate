@@ -5,7 +5,7 @@ import { log, sleep } from '../common/utils';
 import { getTabSession } from '../common/window-session';
 import { WSSingleton } from '../common/ws-singleton';
 import { Host, StartPayload } from '../common/interface';
-import { ensureStatusOverlay, setOccupied } from '../common/dom';
+import { ensureStatusOverlay, setOccupied, updateWorkspace } from '../common/dom';
 import { PromptStreamWorkerClient } from '../common/workers/prompt-stream-worker';
 import {
 	captureDomInspection,
@@ -398,9 +398,10 @@ export abstract class ContentAppAbstract {
 		}
 	}
 
-	public setBoundWorkspaceId(workspaceId?: string) {
+	public setBoundWorkspaceId(workspaceId?: string, projectDir?: string) {
 		const normalized = typeof workspaceId === 'string' ? workspaceId.trim() : '';
 		this.boundWorkspaceId = normalized || undefined;
+		updateWorkspace(this.boundWorkspaceId, projectDir, this.dom);
 	}
 
 	private handleWorkspaceBind(payload: { requestId?: string; workspaceId?: string; projectDir?: string } | undefined) {
@@ -408,6 +409,7 @@ export abstract class ContentAppAbstract {
 		const workspaceId = typeof payload?.workspaceId === 'string' ? payload.workspaceId.trim() : '';
 		const projectDir = typeof payload?.projectDir === 'string' ? payload.projectDir.trim() : '';
 		this.boundWorkspaceId = workspaceId || undefined;
+		updateWorkspace(this.boundWorkspaceId, projectDir, this.dom);
 		if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
 			try {
 				void chrome.runtime.sendMessage({
@@ -695,6 +697,7 @@ export abstract class ContentAppAbstract {
 				if (typeof session.workspaceId === 'string' && session.workspaceId.trim()) {
 					this.boundWorkspaceId = session.workspaceId.trim();
 				}
+				updateWorkspace(this.boundWorkspaceId, session.projectDir, this.dom);
 				log("Retrieved tab session:", this.windowSession);
 				this.onTabSessionReady(session);
 			} else {
