@@ -55,7 +55,7 @@ export interface BridgeRegistration {
 }
 
 export interface GatewayWsMessage {
-  type: 'request' | 'response' | 'register' | 'tools_update' | 'ping' | 'pong';
+  type: 'request' | 'response' | 'register' | 'tools_update' | 'refresh_tools' | 'ping' | 'pong';
   requestId?: string | number;
   bridgeId?: string;
   payload?: any;
@@ -71,9 +71,15 @@ export interface LocalBridgeConnection {
   connectedAt: Date;
   clientName?: string;
   tools: McpTool[];
+  toolsHash?: string;
   resources?: McpResource[];
   prompts?: McpPrompt[];
   lastSeen: Date;
+  lastPingAt?: Date;
+  lastPongAt?: Date;
+  missedPongs?: number;
+  latencyMs?: number;
+  healthStatus?: 'healthy' | 'degraded' | 'stale';
 }
 
 export interface SseSession {

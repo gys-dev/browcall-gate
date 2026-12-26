@@ -19,6 +19,56 @@ interface ManagedMcpServer {
 
 export class LocalMcpProcessManager {
   private servers = new Map<string, ManagedMcpServer>();
+  private onToolsChanged?: (allTools: McpTool[]) => void;
+  private toolsChangedDebounceTimer: NodeJS.Timeout | null = null;
+  private lastEmittedToolsHash = '';
+
+  public setOnToolsChanged(listener?: (allTools: McpTool[]) => void): void {
+    this.onToolsChanged = listener;
+  }
+
+  public getAllTools(): McpTool[] {
+    const allTools: McpTool[] = [];
+    for (const server of this.servers.values()) {
+      for (const tool of server.tools) {
+        allTools.push(tool);
+      }
+    }
+    return allTools;
+  }
+
+  public async refreshAllTools(): Promise<McpTool[]> {
+    for (const server of this.servers.values()) {
+      const tools = await this.fetchToolsList(server);
+      server.tools = tools;
+    }
+    const allTools = this.getAllTools();
+    this.scheduleToolsChangedNotification(allTools);
+    return allTools;
+  }
+
+  private scheduleToolsChangedNotification(precomputed?: McpTool[]): void {
+    if (!this.onToolsChanged) return;
+    if (this.toolsChangedDebounceTimer) {
+      clearTimeout(this.toolsChangedDebounceTimer);
+    }
+    this.toolsChangedDebounceTimer = setTimeout(() => {
+      this.toolsChangedDebounceTimer = null;
+      const tools = precomputed ?? this.getAllTools();
+      const hash = JSON.stringify(
+        tools
+          .map((t) => ({ name: t.name, description: t.description || '', inputSchema: t.inputSchema || {} }))
+          .sort((a, b) => a.name.localeCompare(b.name))
+      );
+      if (hash === this.lastEmittedToolsHash) return;
+      this.lastEmittedToolsHash = hash;
+      try {
+        this.onToolsChanged?.(tools);
+      } catch (err) {
+        console.warn('[LocalMcpProcessManager] onToolsChanged listener failed:', err);
+      }
+    }, 150);
+  }
 
   /**
    * Start and initialize local MCP servers configured in config
@@ -84,11 +134,24 @@ export class LocalMcpProcessManager {
       if (!trimmed) return;
 
       try {
-        const parsed = JSON.parse(trimmed) as JsonRpcResponse;
+        const parsed = JSON.parse(trimmed) as JsonRpcResponse & { method?: string };
         if (parsed.id !== undefined && pendingRequests.has(parsed.id)) {
           const handler = pendingRequests.get(parsed.id)!;
           pendingRequests.delete(parsed.id);
           handler.resolve(parsed);
+          return;
+        }
+        if (parsed.id === undefined && parsed.method === 'notifications/tools/list_changed') {
+          console.log(
+            `[LocalMcpProcessManager] Received notifications/tools/list_changed from '${serverName}', refreshing tools...`
+          );
+          const managed = this.servers.get(serverName);
+          if (managed) {
+            void this.fetchToolsList(managed).then((updatedTools) => {
+              managed.tools = updatedTools;
+              this.scheduleToolsChangedNotification();
+            });
+          }
         }
       } catch (err) {
         // Log non-JSON stdout debug lines
@@ -102,6 +165,11 @@ export class LocalMcpProcessManager {
 
     child.on('exit', (code) => {
       console.warn(`[Local MCP Server (${serverName})] Process exited with code ${code}`);
+      const managed = this.servers.get(serverName);
+      if (managed && managed.tools.length > 0) {
+        managed.tools = [];
+        this.scheduleToolsChangedNotification();
+      }
     });
 
     return {
@@ -221,13 +289,15 @@ export class LocalMcpProcessManager {
    * Route incoming JSON-RPC request from Gateway to target local MCP server
    */
   public async handleForwardedRequest(request: JsonRpcRequest): Promise<JsonRpcResponse> {
-    // If request is tools/list, aggregate from all managed servers
+    // If request is tools/list, aggregate from all managed servers and refresh cached ownership
     if (request.method === 'tools/list') {
       const allTools: McpTool[] = [];
       for (const server of this.servers.values()) {
         const tools = await this.fetchToolsList(server);
+        server.tools = tools;
         tools.forEach((t) => allTools.push(t));
       }
+      this.scheduleToolsChangedNotification(allTools);
       return {
         jsonrpc: '2.0',
         id: request.id,
@@ -272,6 +342,10 @@ export class LocalMcpProcessManager {
    * Stop all local processes
    */
   public stopAll(): void {
+    if (this.toolsChangedDebounceTimer) {
+      clearTimeout(this.toolsChangedDebounceTimer);
+      this.toolsChangedDebounceTimer = null;
+    }
     for (const server of this.servers.values()) {
       try {
         server.readline.close();
