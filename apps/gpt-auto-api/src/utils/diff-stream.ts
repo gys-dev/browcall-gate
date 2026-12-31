@@ -82,11 +82,13 @@ export function createRequestDiffCollector(
 
     if (res) {
       res.removeAllListeners();
+      res.on('error', () => {});
       res.destroy();
       res = null;
     }
     if (req) {
       req.removeAllListeners();
+      req.on('error', () => {});
       req.destroy();
       req = null;
     }

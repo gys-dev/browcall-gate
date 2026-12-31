@@ -595,10 +595,11 @@ export abstract class ContentAppAbstract {
 	private handleInvalidatedContext(): void {
 		if (this.contextInvalidated) return;
 		this.contextInvalidated = true;
+		const activeSocket = this.socket;
 		this.send({ type: 'stop' });
 		this.abortActiveTasks();
 		try {
-			this.socket?.close();
+			activeSocket?.close();
 		} catch {
 			// ignore
 		}

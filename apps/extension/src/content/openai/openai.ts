@@ -175,6 +175,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
                 const validMarker = markers.find(
                     (el) =>
                         !el.closest('[style*="display: none"]') &&
+                        !el.closest('[data-transcript-key^="user-message"]') &&
                         !el.closest('[data-user-message-bubble="true"]') &&
                         !el.closest('[data-message-author-role="user"]')
                 );
@@ -249,6 +250,10 @@ export class OpenAIContentApp extends ContentAppAbstract {
             return Array.from(turnRoot.querySelectorAll('.turn-action-controls')).some(
                 isAssistantMarker
             );
+        }
+
+        if (lastNodeSelector) {
+            return Boolean(this.findTurnCompletionMarker(lastResponse, lastNodeSelector));
         }
 
         return false;
