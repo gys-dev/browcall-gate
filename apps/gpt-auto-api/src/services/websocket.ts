@@ -30,7 +30,7 @@ type MessageType = 'answer' | 'stop' | 'register';
 
 type WSCallback = (type: MessageType, response: string, uuid?: string) => void;
 
-const REQUEST_TIMEOUT_MS = 300_000;
+const REQUEST_TIMEOUT_MS = 3 * 60 * 60 * 1000; // 3 hours
 const NEXT_DISPATCH_DELAY_MS = 300;
 const HANDOFF_TTL_MS = 60_000;
 const MAX_STORED_TURNS = 80;

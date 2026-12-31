@@ -4,6 +4,7 @@ import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { randomUUID } from 'crypto';
 import { BridgeManager, ToolsChangedEvent } from '../services/bridge-manager';
+import { DiffHub } from '../services/diff-hub';
 import {
   BUILTIN_BROWSER_TOOLS,
   executeBuiltinBrowserTool,
@@ -23,7 +24,7 @@ interface ActiveMcpSession {
 
 const TOOL_LIST_CHANGED_DEBOUNCE_MS = 150;
 
-export function createMcpRouter(bridgeManager: BridgeManager): Router {
+export function createMcpRouter(bridgeManager: BridgeManager, diffHub: DiffHub = new DiffHub()): Router {
   const router = Router();
   const startedAt = new Date();
   const startedAtMs = Date.now();
@@ -143,6 +144,94 @@ export function createMcpRouter(bridgeManager: BridgeManager): Router {
       workspaceId,
       notifiedBridges,
     });
+  });
+
+  /**
+   * Ephemeral File Diff History Endpoint (TTL/bounded ring buffer)
+   */
+  router.get('/diffs', (req: Request, res: Response) => {
+    const workspaceId =
+      (req.query.workspaceId as string) || (req.headers['x-workspace-id'] as string) || undefined;
+    const connectionId = (req.query.connectionId as string) || undefined;
+    const bridgeId =
+      (req.query.bridgeId as string) || (req.headers['x-bridge-id'] as string) || undefined;
+    const sinceParam = req.query.since as string | undefined;
+    const drain = req.query.drain === 'true' || req.query.drain === '1';
+
+    let sinceMs: number | undefined;
+    if (sinceParam) {
+      const numeric = Number(sinceParam);
+      sinceMs = Number.isFinite(numeric) ? numeric : Date.parse(sinceParam);
+      if (Number.isNaN(sinceMs)) {
+        sinceMs = undefined;
+      }
+    }
+
+    const events = diffHub.query({ workspaceId, connectionId, bridgeId }, { sinceMs, drain });
+    res.json({
+      count: events.length,
+      events,
+    });
+  });
+
+  /**
+   * Clear buffered diff events immediately
+   */
+  router.delete('/diffs', (req: Request, res: Response) => {
+    const workspaceId =
+      (req.query.workspaceId as string) || (req.headers['x-workspace-id'] as string) || undefined;
+    const connectionId = (req.query.connectionId as string) || undefined;
+    const bridgeId =
+      (req.query.bridgeId as string) || (req.headers['x-bridge-id'] as string) || undefined;
+    const cleared = diffHub.clear({ workspaceId, connectionId, bridgeId });
+    res.json({ cleared });
+  });
+
+  /**
+   * Real-time File Diff SSE Stream (releases subscriber immediately on close)
+   */
+  router.get('/diffs/stream', (req: Request, res: Response) => {
+    const workspaceId =
+      (req.query.workspaceId as string) || (req.headers['x-workspace-id'] as string) || undefined;
+    const connectionId = (req.query.connectionId as string) || undefined;
+    const bridgeId =
+      (req.query.bridgeId as string) || (req.headers['x-bridge-id'] as string) || undefined;
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof (res as Response & { flushHeaders?: () => void }).flushHeaders === 'function') {
+      (res as Response & { flushHeaders: () => void }).flushHeaders();
+    }
+
+    const unsubscribe = diffHub.subscribe({ workspaceId, connectionId, bridgeId }, (event) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`id: ${event.eventId}\n`);
+      res.write(`event: diff\n`);
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+      if (typeof (res as Response & { flush?: () => void }).flush === 'function') {
+        (res as Response & { flush: () => void }).flush();
+      }
+    });
+
+    const keepAlive = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(keepAlive);
+        return;
+      }
+      res.write(': keepalive\n\n');
+    }, 15_000);
+    if (typeof keepAlive.unref === 'function') {
+      keepAlive.unref();
+    }
+
+    const cleanup = () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
   });
 
   /**

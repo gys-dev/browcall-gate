@@ -45,13 +45,16 @@ export interface GatewayWsMessage {
     | 'request'
     | 'response'
     | 'register'
+    | 'registered'
     | 'tools_update'
     | 'refresh_tools'
+    | 'diff_event'
     | 'ping'
     | 'pong'
     | 'refresh_context'
     | 'context_updated';
   requestId?: string | number;
   bridgeId?: string;
+  connectionId?: string;
   payload?: any;
 }

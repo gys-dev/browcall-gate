@@ -5,8 +5,10 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import dotenv from 'dotenv';
 import { BridgeManager, HealthCheckOptions } from './services/bridge-manager';
+import { DiffHub } from './services/diff-hub';
 import { createMcpRouter } from './routes/mcp';
 import { GatewayWsMessage } from './types';
+import { DiffEvent } from 'interfaces';
 
 dotenv.config();
 
@@ -21,6 +23,7 @@ export function startGateway(
     wsPortArg || (process.env.GATEWAY_WS_PORT ? Number(process.env.GATEWAY_WS_PORT) : 8768);
 
   const bridgeManager = new BridgeManager();
+  const diffHub = new DiffHub();
 
   // Initialize Express HTTP app
   const app = express();
@@ -29,7 +32,7 @@ export function startGateway(
   app.use(bodyParser.urlencoded({ limit: '100mb', extended: true }));
 
   // Attach MCP routes
-  const router = createMcpRouter(bridgeManager);
+  const router = createMcpRouter(bridgeManager, diffHub);
   app.use(router);
 
   const server = http.createServer(app);
@@ -84,6 +87,22 @@ export function startGateway(
           return;
         }
 
+        if (msg.type === 'diff_event' && msg.payload) {
+          const conn = registeredConnectionId
+            ? bridgeManager.getBridge(registeredConnectionId)
+            : undefined;
+          const rawEvent = msg.payload as DiffEvent;
+          const stampedEvent: DiffEvent = {
+            ...rawEvent,
+            connectionId: registeredConnectionId || rawEvent.connectionId || bridgeId || 'unknown',
+            bridgeId: conn?.bridgeId || bridgeId || rawEvent.bridgeId || 'unknown',
+            workspaceId: conn?.workspaceId ?? rawEvent.workspaceId,
+            projectDir: conn?.projectDir || rawEvent.projectDir || '',
+          };
+          diffHub.publish(stampedEvent);
+          return;
+        }
+
         if (msg.type === 'ping') {
           ws.send(JSON.stringify({ type: 'pong', requestId: msg.requestId, payload: msg.payload }));
           return;
@@ -126,7 +145,7 @@ export function startGateway(
     console.log(`[Gateway HTTP] MCP endpoint available at http://localhost:${httpPort}/mcp`);
   });
 
-  return { server, wss, bridgeManager };
+  return { server, wss, bridgeManager, diffHub };
 }
 
 function runCLI() {

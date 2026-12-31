@@ -55,9 +55,10 @@ export interface BridgeRegistration {
 }
 
 export interface GatewayWsMessage {
-  type: 'request' | 'response' | 'register' | 'tools_update' | 'refresh_tools' | 'ping' | 'pong';
+  type: 'request' | 'response' | 'register' | 'registered' | 'tools_update' | 'refresh_tools' | 'diff_event' | 'ping' | 'pong';
   requestId?: string | number;
   bridgeId?: string;
+  connectionId?: string;
   payload?: any;
 }
 
