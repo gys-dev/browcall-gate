@@ -3,15 +3,13 @@ import { setOccupied } from '../../common/dom';
 import { ContentAppAbstract } from '../content.abstract';
 import { Host, StartPayload } from '../../common/interface';
 import { DEFAULT_SELECTORS } from '../../common/selectors';
-import { DecoderPlain } from '../../common/html-decoder/decoder-plain';
-import { DecoderMarkdown } from '../../common/html-decoder/decoder-markdown';
-import { DecoderJson } from '../../common/html-decoder/decoder-json';
 import {
     createTrailingThrottle,
     readInputText,
     resolveEditableInput,
     submitAndVerify,
 } from '../common/dom-composer';
+import { decodeResponseElement, stripIgnoredElements } from '../shared/response-decoder';
 
 export class GeminiContentApp extends ContentAppAbstract {
     readonly host = Host.Gemini;
@@ -28,48 +26,17 @@ export class GeminiContentApp extends ContentAppAbstract {
     }
 
     removeIgnoredClasses(rootEl: Element): Element {
-        const ignoreSelector = this.getSelector('ignoreClasses');
-        if (!ignoreSelector) return rootEl;
-        const toRemoves = rootEl.querySelectorAll(ignoreSelector);
-        toRemoves.forEach(el => el.remove());
-        return rootEl;
+        return stripIgnoredElements(rootEl, this.getSelector('ignoreClasses'));
     }
 
     async extractResponseText(): Promise<{ text: string; citations: any[] }> {
-        const responseEl = this.getLastResponse();
-
-        if (!responseEl) {
-            return { text: '', citations: [] };
-        }
-
-        const filteredEl = this.removeIgnoredClasses(responseEl?.cloneNode(true) as Element);
-        switch (this.outputFormat) {
-            case 'markdown': {
-                const markdownDecoder = new DecoderMarkdown();
-                const text = await markdownDecoder.decode(filteredEl);
-                return { text, citations: [] };
-            }
-            case 'plain': {
-                const plainDecoder = new DecoderPlain();
-                const text = await plainDecoder.decode(filteredEl);
-                return { text, citations: [] };
-            }
-            case 'json': {
-                const jsonDecoder = new DecoderJson();
-                log("Extracting JSON response from element:", filteredEl);
-                const text = await jsonDecoder.decode(filteredEl);
-                return { text, citations: [] };
-            }
-            case 'image': {
-                const imgEl = responseEl.querySelector('img') as HTMLImageElement;
-                const text = imgEl?.src || '';
-                return { text, citations: [] };
-            }
-            default: {
-                log("Unknown output format, defaulting to plain text:", this.outputFormat);
-                return { text: '', citations: [] };
-            }
-        }
+        return decodeResponseElement(
+            this.getLastResponse(),
+            this.outputFormat,
+            this.getSelector('ignoreClasses'),
+            false,
+            { host: this.host, profile: 'claude-code' }
+        );
     }
 
     isResponseComplete(): boolean {
@@ -229,9 +196,5 @@ export class GeminiContentApp extends ContentAppAbstract {
             throttle.trigger();
         });
         throttle.trigger();
-    }
-
-    protected connect() {
-        super.connect();
     }
 }

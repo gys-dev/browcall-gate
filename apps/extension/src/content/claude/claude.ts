@@ -3,15 +3,13 @@ import { setOccupied } from '../../common/dom';
 import { ContentAppAbstract } from '../content.abstract';
 import { Host, StartPayload } from '../../common/interface';
 import { DEFAULT_SELECTORS } from '../../common/selectors';
-import { DecoderPlain } from '../../common/html-decoder/decoder-plain';
-import { DecoderMarkdown } from '../../common/html-decoder/decoder-markdown';
-import { DecoderJson } from '../../common/html-decoder/decoder-json';
 import {
     createTrailingThrottle,
     readInputText,
     resolveEditableInput,
     submitAndVerify,
 } from '../common/dom-composer';
+import { decodeResponseElement, stripIgnoredElements } from '../shared/response-decoder';
 
 const CLAUDE_LIMIT_PATTERNS = [
     /exceed\s+(the\s+)?length\s+limit/i,
@@ -29,11 +27,7 @@ export class ClaudeContentApp extends ContentAppAbstract {
     }
 
     removeIgnoredClasses(rootEl: Element): Element {
-        const ignoreSelector = this.getSelector('ignoreClasses');
-        if (!ignoreSelector) return rootEl;
-        const toRemoves = rootEl.querySelectorAll(ignoreSelector);
-        toRemoves.forEach(el => el.remove());
-        return rootEl;
+        return stripIgnoredElements(rootEl, this.getSelector('ignoreClasses'));
     }
 
     private getInput(): HTMLElement | null {
@@ -63,28 +57,13 @@ export class ClaudeContentApp extends ContentAppAbstract {
     }
 
     async extractResponseText(): Promise<{ text: string; citations: any[] }> {
-        const responseEl = this.getLastResponse();
-        if (!responseEl) return { text: '', citations: [] };
-
-        const filteredEl = this.removeIgnoredClasses(responseEl?.cloneNode(true) as Element);
-        switch (this.outputFormat) {
-            case 'markdown':
-                return {
-                    text: await new DecoderMarkdown().decode(filteredEl),
-                    citations: [],
-                };
-            case 'json':
-                return {
-                    text: await new DecoderJson().decode(filteredEl),
-                    citations: [],
-                };
-            case 'plain':
-            default:
-                return {
-                    text: await new DecoderPlain().decode(filteredEl),
-                    citations: [],
-                };
-        }
+        return decodeResponseElement(
+            this.getLastResponse(),
+            this.outputFormat,
+            this.getSelector('ignoreClasses'),
+            true,
+            { host: this.host, profile: 'claude-code' }
+        );
     }
 
     isResponseComplete(): boolean {

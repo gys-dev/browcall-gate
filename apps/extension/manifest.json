@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Browcall Extension",
   "description": "A supportive extension for execute command from Browcall",
-  "version": "1.15.120",
+  "version": "1.2.0",
   "author": "Dhy Solutions Team",
   "short_name": "Browcall Extension",
   "icons": {
@@ -32,8 +32,6 @@
   },
   "permissions": [
     "storage",
-    "contextMenus",
-    "notifications",
     "activeTab",
     "tabGroups"
   ],

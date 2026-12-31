@@ -910,4 +910,161 @@ describe('OpenAIContentApp 3-turn two-slot summary loop & in-tab switch', () => 
         const sentTexts = compactReqAfter.data.domTurns.map((t: any) => t.text);
         expect(sentTexts).toEqual(['Current session question', 'Current session answer']);
     });
+
+    it('transitions HUD label out of PARSING INPUT (never stuck at 100%) and accepts ProseMirror markdown normalization without cascading', async () => {
+        document.body.innerHTML = `
+            <div id="contentAppStatus">
+                <div id="hudOccupiedBadge" class="hud-hidden">
+                    <span id="hudOccupiedLabel">TASK RUNNING</span>
+                </div>
+            </div>
+            <main>
+                <form data-chatgpt-composer>
+                    <div data-composer-input>
+                        <div role="textbox" contenteditable="true" aria-label="Ask ChatGPT" id="active-input"></div>
+                    </div>
+                    <button type="submit" aria-label="Send" id="activeSend">Send</button>
+                </form>
+            </main>
+        `;
+
+        const labelEl = document.getElementById('hudOccupiedLabel')!;
+        const observedLabels: string[] = [];
+        const labelObserver = new MutationObserver(() => {
+            if (labelEl.textContent) observedLabels.push(labelEl.textContent);
+        });
+        labelObserver.observe(labelEl, { childList: true, characterData: true, subtree: true });
+
+        const editor = document.getElementById('active-input')!;
+        const pasteSpy = vi.fn();
+        editor.addEventListener('paste', pasteSpy);
+
+        // Simulate ProseMirror stripping markdown tokens (#, **, `) during chunked execCommand insertText
+        (document as any).execCommand = vi.fn((cmd: string, _ui?: boolean, val?: string) => {
+            if (cmd === 'delete') {
+                editor.textContent = '';
+                return true;
+            }
+            if (cmd === 'insertText' && typeof val === 'string') {
+                const normalized = val.replace(/^#+\s*/gm, '').replace(/\*\*/g, '').replace(/`/g, '');
+                editor.textContent = (editor.textContent || '') + normalized;
+                return true;
+            }
+            return false;
+        });
+
+        document.getElementById('activeSend')!.addEventListener('click', () => {
+            editor.textContent = '';
+            const main = document.querySelector('main')!;
+            const userTurn = document.createElement('div');
+            userTurn.setAttribute('data-message-author-role', 'user');
+            userTurn.textContent = 'Sent';
+            main.appendChild(userTurn);
+        });
+
+        const markdownPrompt = Array.from(
+            { length: 140 },
+            (_, i) => `## Section ${i}\nCheck **status** for \`item_${i}\` in final verification block`
+        ).join('\n');
+
+        const app = new OpenAIContentApp();
+        (app as any).socket = mockWs;
+        (app as any).windowSession = { tabId: 42, apiPort: 8766, socketPort: 8765 };
+
+        await app.start({ uuid: 'u-hud-1', text: markdownPrompt, outputFormat: 'plain' });
+        labelObserver.disconnect();
+
+        // Strategy 1 accepted ProseMirror normalization -> never fell through to paste (Strategy 2)
+        expect(pasteSpy).not.toHaveBeenCalled();
+        // Progress never hit "PARSING INPUT 100%" and transitioned cleanly through SUBMITTING -> TASK RUNNING
+        expect(observedLabels.some((l) => l === 'PARSING INPUT 100%')).toBe(false);
+        expect(observedLabels.some((l) => l.startsWith('PARSING INPUT '))).toBe(true);
+        expect(observedLabels).toContain('VERIFYING INPUT...');
+        expect(observedLabels).toContain('SUBMITTING...');
+        expect(labelEl.textContent).toBe('TASK RUNNING');
+
+        // Also ensure a dropped trailing chunk is still rejected by matchesInsertedText
+        const sig = (await (app as any).promptStreamWorker.prepareChunks(markdownPrompt)).signature;
+        const truncated = markdownPrompt.slice(0, Math.floor(markdownPrompt.length * 0.92));
+        expect(await (app as any).matchesInsertedText(truncated, sig, markdownPrompt)).toBe(false);
+
+        (app as any).observer?.disconnect();
+    });
+
+    it('clears TASK RUNNING, sends stop, and closes WS if occupyTab throws Extension context invalidated', async () => {
+        document.body.innerHTML = `
+            <div id="contentAppStatus">
+                <div id="hudOccupiedBadge" class="hud-hidden">
+                    <span id="hudOccupiedLabel">TASK RUNNING</span>
+                </div>
+            </div>
+        `;
+
+        const closeSpy = vi.fn();
+        mockWs.close = closeSpy;
+        (globalThis as any).chrome.runtime.sendMessage = vi.fn(async (msg: any) => {
+            if (msg.source === ConnectWindowEnum.PollingSession) return true;
+            if (msg.source === ConnectWindowEnum.Occupied) {
+                throw new Error('Extension context invalidated.');
+            }
+            return { ok: true };
+        });
+
+        const app = new OpenAIContentApp();
+        (app as any).socket = mockWs;
+        (app as any).windowSession = { tabId: 42, apiPort: 8766, socketPort: 8765 };
+
+        (app as any).enqueueTask({ uuid: 'u-invalidated', text: 'hello', outputFormat: 'plain' });
+        await new Promise((r) => setTimeout(r, 50));
+
+        expect(wsSent.some((m) => m.type === 'stop' && m.data?.uuid === 'u-invalidated')).toBe(true);
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(document.getElementById('hudOccupiedBadge')!.classList.contains('hud-hidden')).toBe(true);
+        expect((app as any).isProcessingQueue).toBe(false);
+    });
+
+    it('detects completion when .turn-action-controls sits 4-5 div levels above response without leaking prior turns', () => {
+        // Mirror live chatgpt.com nesting where parentElement.parentElement stops at [data-turn-response="answer"]
+        document.body.innerHTML = `
+            <main id="thread">
+                <div class="turn-pair" id="turn1">
+                    <div data-turn-activity-window="">
+                        <div>
+                            <div data-transcript-key="assistant-message-0" data-turn-response="answer">
+                                <div>
+                                    <div data-chatgpt-assistant-response="" id="resp1">Old reply</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="turn-action-controls">
+                        <button aria-label="Copy" data-state="closed">Copy</button>
+                    </div>
+                </div>
+                <div class="turn-pair" id="turn2">
+                    <div data-turn-activity-window="">
+                        <div>
+                            <div data-transcript-key="assistant-message-1" data-turn-response="answer">
+                                <div>
+                                    <div data-chatgpt-assistant-response="" id="resp2">In-progress reply</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </main>
+        `;
+
+        const app = new OpenAIContentApp();
+        // Turn 2 has no .turn-action-controls yet -> MUST NOT falsely match Turn 1's Copy button
+        expect(app.isResponseComplete()).toBe(false);
+
+        // Once ChatGPT mounts .turn-action-controls on Turn 2 (5 levels above #resp2) -> MUST return true
+        const controls = document.createElement('div');
+        controls.className = 'turn-action-controls';
+        controls.innerHTML = '<button aria-label="Copy" data-state="closed">Copy</button>';
+        document.getElementById('turn2')!.appendChild(controls);
+
+        expect(app.isResponseComplete()).toBe(true);
+    });
 });

@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import { CommuteEvent } from 'interfaces';
 import { getWebsocketServerInstance } from '../../services/websocket';
 import { setupSSEResponse, writeSSEData, endSSEResponse, startSSEKeepAlive } from '../../utils/sse';
+import { computeSafeStreamDelta } from '../../utils/stream-delta';
 
 const sseRouter = Router();
 
@@ -103,7 +104,7 @@ async function handleSSERequest(req: Request, res: Response) {
 
   const wsServer = getWebsocketServerInstance();
   let responseFinished = false;
-  let prevTextLen = 0;
+  let emittedText = '';
   const stopKeepAlive = startSSEKeepAlive(res);
 
   const handleClientDisconnect = () => {
@@ -123,9 +124,9 @@ async function handleSSERequest(req: Request, res: Response) {
 
     try {
       const fullText = (response || '').trim();
-      const deltaText = fullText.slice(prevTextLen);
+      const { delta: deltaText, emitted } = computeSafeStreamDelta(emittedText, fullText);
       if (deltaText) {
-        prevTextLen = fullText.length;
+        emittedText = emitted;
       }
 
       if (type === 'answer' && sourceUuid === uuid) {

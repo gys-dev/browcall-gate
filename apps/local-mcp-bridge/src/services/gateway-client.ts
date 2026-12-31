@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import WebSocket from 'ws';
 import { BridgeConfig, GatewayWsMessage, McpTool } from '../types';
+import { DiffTracker } from './diff-tracker';
 import { LocalMcpProcessManager } from './mcp-process';
 
 function canonicalizeValue(value: unknown): unknown {
@@ -36,6 +37,8 @@ export class GatewayClient {
   private config: BridgeConfig;
   private processManager: LocalMcpProcessManager;
   private contextRefresher?: () => string;
+  private diffTracker: DiffTracker;
+  private connectionId: string | null = null;
   private tools: McpTool[] = [];
   private isConnected = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -48,6 +51,11 @@ export class GatewayClient {
     this.config = config;
     this.processManager = processManager;
     this.contextRefresher = contextRefresher;
+    this.diffTracker = new DiffTracker({
+      bridgeId: config.bridgeId,
+      workspaceId: config.workspaceId,
+      projectDir: config.projectDir || process.cwd(),
+    });
   }
 
   /**
@@ -129,22 +137,56 @@ export class GatewayClient {
       try {
         const msg = JSON.parse(data.toString()) as GatewayWsMessage;
 
+        if (msg.type === 'registered' && msg.connectionId) {
+          this.connectionId = msg.connectionId;
+          return;
+        }
+
         if (msg.type === 'request' && msg.requestId && msg.payload) {
           console.log(
             `[GatewayClient] Received forwarded request '${msg.payload.method}' (Req ID: ${msg.requestId})`
           );
 
-          // Handle request with local MCP servers
-          const responsePayload = await this.processManager.handleForwardedRequest(msg.payload);
+          // Capture file snapshot before mutating tool runs (non-blocking, no approval gate)
+          const diffSnapshot = this.diffTracker.captureBefore(msg.payload);
+          let responsePayload;
+          try {
+            // Handle request with local MCP servers
+            responsePayload = await this.processManager.handleForwardedRequest(msg.payload);
 
-          // Send correlated response back over WebSocket to Gateway
-          const responseMsg: GatewayWsMessage = {
-            type: 'response',
-            requestId: msg.requestId,
-            bridgeId: this.config.bridgeId,
-            payload: responsePayload,
-          };
-          this.ws?.send(JSON.stringify(responseMsg));
+            // Send correlated response back over WebSocket to Gateway immediately
+            const responseMsg: GatewayWsMessage = {
+              type: 'response',
+              requestId: msg.requestId,
+              bridgeId: this.config.bridgeId,
+              payload: responsePayload,
+            };
+            this.ws?.send(JSON.stringify(responseMsg));
+
+            // Emit compact diff events after response and release snapshot RAM
+            const diffEvents = this.diffTracker.captureAfter(
+              diffSnapshot,
+              responsePayload,
+              this.connectionId || this.config.bridgeId
+            );
+            for (const event of diffEvents) {
+              const diffMsg: GatewayWsMessage = {
+                type: 'diff_event',
+                bridgeId: this.config.bridgeId,
+                connectionId: this.connectionId || undefined,
+                payload: event,
+              };
+              this.ws?.send(JSON.stringify(diffMsg));
+            }
+          } finally {
+            // Ensure snapshot references are always cleared if an unexpected error occurs
+            if (diffSnapshot) {
+              for (const file of diffSnapshot.files) {
+                file.oldContent = null;
+              }
+              diffSnapshot.files.length = 0;
+            }
+          }
           return;
         }
 

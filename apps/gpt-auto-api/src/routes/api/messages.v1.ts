@@ -6,6 +6,11 @@ import { setupSSEResponse, writeAnthropicEvent, startSSEKeepAlive } from '../../
 import { logClaudeMessage, logClaudeRequest } from '../../utils/claude-message-csv';
 import { stripClaudeAgentInitContext } from '../../services/context-compactor';
 import { resolveWorkspaceTarget } from '../../services/workspace-resolver';
+import {
+  createRequestDiffCollector,
+  formatDiffEventMarkdown,
+  formatDiffMarkdown,
+} from '../../utils/diff-stream';
 
 const messagesRouter = Router({ mergeParams: true });
 
@@ -213,8 +218,17 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
     },
   };
 
+  const requestWorkspaceId =
+    workspaceResolution.workspaceId ||
+    (req.headers['x-workspace-id'] as string) ||
+    (req.query.workspaceId as string) ||
+    undefined;
   let responseFinished = false;
-  let prevTextLen = 0;
+  let latestText = '';
+  let streamedDiffCount = 0;
+  let streamedDiffChars = 0;
+  let diffBlockIndex: number | null = null;
+  let nextBlockIndex = 0;
   let stopKeepAlive: (() => void) | null = null;
 
   const writeRequestAnalysis = (status: string, responseLength: number) => {
@@ -240,16 +254,6 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
     });
   };
 
-  const handleClientDisconnect = () => {
-    if (!responseFinished) {
-      responseFinished = true;
-      stopKeepAlive?.();
-      wsServer.cancelRequest(uuid);
-      writeRequestAnalysis('cancelled', prevTextLen);
-    }
-  };
-  res.on('close', handleClientDisconnect);
-
   if (stream) {
     setupSSEResponse(res);
     stopKeepAlive = startSSEKeepAlive(res);
@@ -267,67 +271,127 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
         usage: { input_tokens: 10, output_tokens: 1 },
       },
     });
-
-    writeAnthropicEvent(res, 'content_block_start', {
-      type: 'content_block_start',
-      index: 0,
-      content_block: { type: 'text', text: '' },
-    });
   }
+
+  // Stream file diffs to Claude Code in real time as they happen;
+  // defer the final assistant text until 'stop' so it renders cleanly after the diffs.
+  const diffCollector = createRequestDiffCollector({
+    workspaceId: requestWorkspaceId,
+    onEvent: stream
+      ? (event) => {
+        if (responseFinished || res.writableEnded || res.destroyed) return;
+        if (diffBlockIndex === null) {
+          diffBlockIndex = nextBlockIndex++;
+          writeAnthropicEvent(res, 'content_block_start', {
+            type: 'content_block_start',
+            index: diffBlockIndex,
+            content_block: { type: 'text', text: '' },
+          });
+        }
+
+        const chunk = formatDiffEventMarkdown(event, streamedDiffCount === 0);
+        streamedDiffCount++;
+        streamedDiffChars += chunk.length;
+
+        writeAnthropicEvent(res, 'content_block_delta', {
+          type: 'content_block_delta',
+          index: diffBlockIndex,
+          delta: { type: 'text_delta', text: chunk },
+        });
+      }
+      : undefined,
+  });
+
+  const handleClientDisconnect = () => {
+    if (!responseFinished) {
+      responseFinished = true;
+      stopKeepAlive?.();
+      diffCollector.dispose();
+      wsServer.cancelRequest(uuid);
+      writeRequestAnalysis('cancelled', latestText.length);
+      latestText = '';
+    }
+  };
+  res.on('close', handleClientDisconnect);
 
   wsServer.sendRequest(socketPayload, (type, response, sourceUuid) => {
     if (responseFinished) return;
 
     try {
       const fullText = (response || '').trim();
-      const deltaText = fullText.slice(prevTextLen);
-      if (deltaText) {
-        prevTextLen = fullText.length;
+      if (fullText) {
+        latestText = fullText;
       }
 
       if (type === 'answer' && sourceUuid === uuid) {
-        if (stream && deltaText) {
-          writeAnthropicEvent(res, 'content_block_delta', {
-            type: 'content_block_delta',
-            index: 0,
-            delta: { type: 'text_delta', text: deltaText },
-          });
-        }
+        // Hold final assistant text until 'stop' so realtime diff blocks appear first
+        return;
       } else if (type === 'stop' && sourceUuid === uuid) {
         responseFinished = true;
         stopKeepAlive?.();
         res.off('close', handleClientDisconnect);
-        writeRequestAnalysis('completed', fullText.length);
+        const remainingDiffs = diffCollector.drainAndDispose();
+        const finalText = fullText || latestText;
+        latestText = '';
+        writeRequestAnalysis('completed', finalText.length);
 
         if (stream) {
-          if (deltaText) {
-            writeAnthropicEvent(res, 'content_block_delta', {
-              type: 'content_block_delta',
-              index: 0,
-              delta: { type: 'text_delta', text: deltaText },
+          // Close realtime diff block before opening the final content block
+          if (diffBlockIndex !== null) {
+            writeAnthropicEvent(res, 'content_block_stop', {
+              type: 'content_block_stop',
+              index: diffBlockIndex,
             });
+            diffBlockIndex = null;
           }
 
-          writeAnthropicEvent(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+          const textBlockIndex = nextBlockIndex++;
+          const textPrefix = streamedDiffCount > 0 && finalText ? '\n\n---\n\n' : '';
+          const emittedFinalText = `${textPrefix}${finalText}`;
+
+          writeAnthropicEvent(res, 'content_block_start', {
+            type: 'content_block_start',
+            index: textBlockIndex,
+            content_block: { type: 'text', text: '' },
+          });
+          if (emittedFinalText) {
+            writeAnthropicEvent(res, 'content_block_delta', {
+              type: 'content_block_delta',
+              index: textBlockIndex,
+              delta: { type: 'text_delta', text: emittedFinalText },
+            });
+          }
+          writeAnthropicEvent(res, 'content_block_stop', {
+            type: 'content_block_stop',
+            index: textBlockIndex,
+          });
+
           writeAnthropicEvent(res, 'message_delta', {
             type: 'message_delta',
             delta: { stop_reason: 'end_turn', stop_sequence: null },
-            usage: { output_tokens: fullText.length },
+            usage: { output_tokens: finalText.length + streamedDiffChars },
           });
           writeAnthropicEvent(res, 'message_stop', { type: 'message_stop' });
           res.end();
         } else {
+          const diffMarkdown = formatDiffMarkdown(remainingDiffs);
+          const contentBlocks: Array<{ type: 'text'; text: string }> = [];
+          if (diffMarkdown) {
+            contentBlocks.push({ type: 'text', text: diffMarkdown });
+          }
+          contentBlocks.push({ type: 'text', text: finalText });
+
           res.json({
             id: msgId,
             type: 'message',
             role: 'assistant',
-            content: [{ type: 'text', text: fullText }],
+            content: contentBlocks,
             model,
             stop_reason: 'end_turn',
             stop_sequence: null,
             usage: {
               input_tokens: requestPayload.length,
-              output_tokens: fullText.length,
+              output_tokens: finalText.length + diffMarkdown.length,
             },
           });
         }
@@ -338,8 +402,10 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
       if (!responseFinished) {
         responseFinished = true;
         stopKeepAlive?.();
+        diffCollector.dispose();
         res.off('close', handleClientDisconnect);
-        writeRequestAnalysis('error', prevTextLen);
+        writeRequestAnalysis('error', latestText.length);
+        latestText = '';
 
         if (stream) {
           writeAnthropicEvent(res, 'error', {
