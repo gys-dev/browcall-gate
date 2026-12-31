@@ -77,4 +77,49 @@ describe('PromptStreamWorkerClient', () => {
             URL.revokeObjectURL = origRevokeObjectUrl;
         }
     });
+
+    it('fails fast on a silently stalled unverified Worker and keeps fallback sticky across destroy()', async () => {
+        const origWorker = (globalThis as any).Worker;
+        const origCreateObjectUrl = URL.createObjectURL;
+        const origRevokeObjectUrl = URL.revokeObjectURL;
+        let constructedCount = 0;
+
+        class SilentWorker {
+            onmessage: ((ev: MessageEvent) => void) | null = null;
+            onerror: (() => void) | null = null;
+            postMessage = vi.fn();
+            terminate = vi.fn();
+            constructor() {
+                constructedCount += 1;
+            }
+        }
+
+        try {
+            (globalThis as any).Worker = SilentWorker;
+            URL.createObjectURL = vi.fn(() => 'blob:silent-worker');
+            URL.revokeObjectURL = vi.fn();
+
+            const client = new PromptStreamWorkerClient();
+            const text = Array.from({ length: 120 }, (_, i) => `Line ${i}: stalled worker fallback test`).join('\n');
+
+            const start = Date.now();
+            const first = await client.prepareChunks(text, 1000);
+            const elapsed = Date.now() - start;
+
+            expect(first.usedWebWorker).toBe(false);
+            expect(first.chunks.join('')).toBe(text);
+            expect(elapsed).toBeLessThan(3000);
+            expect(constructedCount).toBe(1);
+
+            // destroy() must not re-enable a CSP-blocked/stalled worker
+            client.destroy();
+            const second = await client.prepareChunks(text, 1000);
+            expect(second.usedWebWorker).toBe(false);
+            expect(constructedCount).toBe(1);
+        } finally {
+            (globalThis as any).Worker = origWorker;
+            URL.createObjectURL = origCreateObjectUrl;
+            URL.revokeObjectURL = origRevokeObjectUrl;
+        }
+    });
 });

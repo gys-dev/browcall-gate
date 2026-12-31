@@ -13,7 +13,7 @@ export interface PreparedPromptPayload {
 const DEFAULT_MAX_CHUNK_CHARS = 2_500;
 const FALLBACK_YIELD_CHARS = 16_384;
 
-function isWhitespaceCode(code: number): boolean {
+export function isWhitespaceCode(code: number): boolean {
     return (
         code <= 32 ||
         code === 160 ||
@@ -22,6 +22,16 @@ function isWhitespaceCode(code: number): boolean {
         code === 8233 ||
         code === 65279
     );
+}
+
+export function countNonWhitespace(text: string): number {
+    let count = 0;
+    for (let i = 0; i < text.length; i++) {
+        if (!isWhitespaceCode(text.charCodeAt(i))) {
+            count += 1;
+        }
+    }
+    return count;
 }
 
 export function computeSignatureSync(text: string): PromptTextSignature {
@@ -220,11 +230,13 @@ export class PromptStreamWorkerClient {
     private worker: Worker | null = null;
     private blobUrl: string | null = null;
     private workerDisabled = false;
+    private cspBlocked = false;
+    private workerVerified = false;
     private nextJobId = 1;
     private pending = new Map<number, PendingWorkerJob<any>>();
 
     private ensureWorker(): Worker | null {
-        if (this.workerDisabled) return null;
+        if (this.workerDisabled || this.cspBlocked) return null;
         if (this.worker) return this.worker;
 
         if (
@@ -249,6 +261,7 @@ export class PromptStreamWorkerClient {
                 clearTimeout(job.timer);
                 this.pending.delete(payload.id);
                 if (payload.ok) {
+                    this.workerVerified = true;
                     job.resolve(payload.result);
                 } else {
                     job.reject(new Error(payload.error || 'Worker task failed'));
@@ -257,6 +270,7 @@ export class PromptStreamWorkerClient {
 
             worker.onerror = () => {
                 // CSP or runtime blocked the blob worker; permanently switch to sliced async fallback
+                this.cspBlocked = true;
                 this.disableAndRejectPending('Web Worker blocked or errored');
             };
 
@@ -297,7 +311,7 @@ export class PromptStreamWorkerClient {
         }
     }
 
-    private runWorkerOp<T>(payload: Record<string, unknown>, timeoutMs = 15_000): Promise<T> {
+    private runWorkerOp<T>(payload: Record<string, unknown>, timeoutMs = 5_000): Promise<T> {
         return new Promise<T>((resolve, reject) => {
             const worker = this.ensureWorker();
             if (!worker) {
@@ -305,10 +319,16 @@ export class PromptStreamWorkerClient {
                 return;
             }
             const id = this.nextJobId++;
+            const effectiveTimeout = this.workerVerified ? timeoutMs : Math.min(timeoutMs, 1_500);
             const timer = setTimeout(() => {
+                if (!this.workerVerified) {
+                    this.cspBlocked = true;
+                    this.disableAndRejectPending('Web Worker timed out before responding');
+                    return;
+                }
                 this.pending.delete(id);
                 reject(new Error('Web Worker op timed out'));
-            }, timeoutMs);
+            }, effectiveTimeout);
 
             this.pending.set(id, { resolve, reject, timer });
             try {
@@ -401,6 +421,8 @@ export class PromptStreamWorkerClient {
 
     public destroy(): void {
         this.disableAndRejectPending('PromptStreamWorkerClient destroyed');
-        this.workerDisabled = false;
+        if (!this.cspBlocked) {
+            this.workerDisabled = false;
+        }
     }
 }

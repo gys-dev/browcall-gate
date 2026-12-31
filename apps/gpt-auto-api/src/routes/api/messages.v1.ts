@@ -6,6 +6,7 @@ import { setupSSEResponse, writeAnthropicEvent, startSSEKeepAlive } from '../../
 import { logClaudeMessage, logClaudeRequest } from '../../utils/claude-message-csv';
 import { stripClaudeAgentInitContext } from '../../services/context-compactor';
 import { resolveWorkspaceTarget } from '../../services/workspace-resolver';
+import { computeSafeStreamDelta } from '../../utils/stream-delta';
 
 const messagesRouter = Router({ mergeParams: true });
 
@@ -214,7 +215,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
   };
 
   let responseFinished = false;
-  let prevTextLen = 0;
+  let emittedText = '';
   let stopKeepAlive: (() => void) | null = null;
 
   const writeRequestAnalysis = (status: string, responseLength: number) => {
@@ -245,7 +246,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
       responseFinished = true;
       stopKeepAlive?.();
       wsServer.cancelRequest(uuid);
-      writeRequestAnalysis('cancelled', prevTextLen);
+      writeRequestAnalysis('cancelled', emittedText.length);
     }
   };
   res.on('close', handleClientDisconnect);
@@ -280,9 +281,9 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
 
     try {
       const fullText = (response || '').trim();
-      const deltaText = fullText.slice(prevTextLen);
+      const { delta: deltaText, emitted } = computeSafeStreamDelta(emittedText, fullText);
       if (deltaText) {
-        prevTextLen = fullText.length;
+        emittedText = emitted;
       }
 
       if (type === 'answer' && sourceUuid === uuid) {
@@ -339,7 +340,7 @@ messagesRouter.post('/', async (req: Request, res: Response) => {
         responseFinished = true;
         stopKeepAlive?.();
         res.off('close', handleClientDisconnect);
-        writeRequestAnalysis('error', prevTextLen);
+        writeRequestAnalysis('error', emittedText.length);
 
         if (stream) {
           writeAnthropicEvent(res, 'error', {

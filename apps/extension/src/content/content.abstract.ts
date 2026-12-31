@@ -46,6 +46,7 @@ export abstract class ContentAppAbstract {
 
 	private taskQueue: StartPayload[] = [];
 	private isProcessingQueue = false;
+	private contextInvalidated = false;
 	private currentTaskResolver: (() => void) | null = null;
 	private currentTaskTimeoutReset?: (extraMs?: number) => void;
 	protected promptStreamWorker = new PromptStreamWorkerClient();
@@ -586,79 +587,105 @@ export abstract class ContentAppAbstract {
 		void this.processQueue();
 	}
 
+	private isExtensionContextInvalidated(err: unknown): boolean {
+		const msg = err instanceof Error ? err.message : String(err);
+		return /extension context invalidated/i.test(msg);
+	}
+
+	private handleInvalidatedContext(): void {
+		if (this.contextInvalidated) return;
+		this.contextInvalidated = true;
+		this.send({ type: 'stop' });
+		this.abortActiveTasks();
+		try {
+			this.socket?.close();
+		} catch {
+			// ignore
+		}
+	}
+
 	private async processQueue() {
 		if (this.isProcessingQueue) return;
 		this.isProcessingQueue = true;
 
-		while (this.taskQueue.length > 0) {
-			const currentTask = this.taskQueue[0];
-			this.observer?.disconnect();
-			this.setUUID(currentTask.uuid);
-			this.lastText = '';
-			this.stopped = false;
+		try {
+			while (this.taskQueue.length > 0) {
+				const currentTask = this.taskQueue[0];
+				this.observer?.disconnect();
+				this.setUUID(currentTask.uuid);
+				this.lastText = '';
+				this.stopped = false;
 
-			log("Processing task from queue:", currentTask.uuid);
+				log("Processing task from queue:", currentTask.uuid);
 
-			// Wait until tab session is retrieved and tab is allowed to start
-			let allowed = await this.allowToStart();
-			while (!allowed && this.taskQueue.length > 0 && this.taskQueue[0]?.uuid === currentTask.uuid) {
-				await sleep(500);
-				allowed = await this.allowToStart();
-			}
+				// Wait until tab session is retrieved and tab is allowed to start
+				let allowed = await this.allowToStart();
+				while (!allowed && !this.contextInvalidated && this.taskQueue.length > 0 && this.taskQueue[0]?.uuid === currentTask.uuid) {
+					await sleep(500);
+					allowed = await this.allowToStart();
+				}
 
-			if (this.taskQueue.length === 0 || this.taskQueue[0]?.uuid !== currentTask.uuid) {
-				continue;
-			}
+				if (this.contextInvalidated || this.taskQueue.length === 0 || this.taskQueue[0]?.uuid !== currentTask.uuid) {
+					continue;
+				}
 
-			await this.occupyTab();
+				await this.occupyTab();
+				if (this.contextInvalidated || this.taskQueue.length === 0 || this.taskQueue[0]?.uuid !== currentTask.uuid) {
+					continue;
+				}
 
-			await new Promise<void>((resolve) => {
-				let timeoutId: ReturnType<typeof setTimeout>;
-				const armTimeout = (durationMs: number) => {
-					clearTimeout(timeoutId);
-					timeoutId = setTimeout(() => {
-						log("Task safety timeout reached for:", currentTask.uuid);
+				await new Promise<void>((resolve) => {
+					let timeoutId: ReturnType<typeof setTimeout>;
+					const armTimeout = (durationMs: number) => {
+						clearTimeout(timeoutId);
+						timeoutId = setTimeout(() => {
+							log("Task safety timeout reached for:", currentTask.uuid);
+							this.send({ type: 'stop' });
+							this.finishTask();
+						}, durationMs);
+					};
+
+					armTimeout(120000);
+					this.currentTaskTimeoutReset = (extraMs = 120000) => {
+						armTimeout(extraMs);
+					};
+
+					this.currentTaskResolver = () => {
+						clearTimeout(timeoutId);
+						this.currentTaskTimeoutReset = undefined;
+						resolve();
+					};
+
+					this.start(currentTask).catch((err) => {
+						log("Error starting task:", err);
 						this.send({ type: 'stop' });
 						this.finishTask();
-					}, durationMs);
-				};
-
-				armTimeout(120000);
-				this.currentTaskTimeoutReset = (extraMs = 120000) => {
-					armTimeout(extraMs);
-				};
-
-				this.currentTaskResolver = () => {
-					clearTimeout(timeoutId);
-					this.currentTaskTimeoutReset = undefined;
-					resolve();
-				};
-
-				this.start(currentTask).catch((err) => {
-					log("Error starting task:", err);
-					this.send({ type: 'stop' });
-					this.finishTask();
+					});
 				});
-			});
 
-			this.observer?.disconnect();
-			const wasAborted = this.taskQueue.length === 0 || this.taskQueue[0]?.uuid !== currentTask.uuid;
-			this.messageUuid = '';
-			if (!wasAborted) {
-				try {
-					await this.onAfterTaskComplete(currentTask);
-				} catch (err) {
-					log("Post-task hook error:", err);
+				this.observer?.disconnect();
+				const wasAborted = this.taskQueue.length === 0 || this.taskQueue[0]?.uuid !== currentTask.uuid;
+				this.messageUuid = '';
+				if (!wasAborted) {
+					try {
+						await this.onAfterTaskComplete(currentTask);
+					} catch (err) {
+						log("Post-task hook error:", err);
+					}
+				}
+
+				await this.releaseTab();
+				if (this.taskQueue[0]?.uuid === currentTask.uuid) {
+					this.taskQueue.shift();
 				}
 			}
-
-			await this.releaseTab();
-			if (this.taskQueue[0]?.uuid === currentTask.uuid) {
-				this.taskQueue.shift();
-			}
+		} catch (err) {
+			log("Queue processing error:", err);
+			this.send({ type: 'stop' });
+			setOccupied(false);
+		} finally {
+			this.isProcessingQueue = false;
 		}
-
-		this.isProcessingQueue = false;
 	}
 
 	public finishTask() {
@@ -712,52 +739,63 @@ export abstract class ContentAppAbstract {
 		this.messageUuid = uuid;
 	}
 
-	protected async allowToStart() {
-		if (!this.windowSession) {
-			return false;
+	private async sendTabMessage<T = boolean>(
+		source: ConnectWindowEnum,
+		payload: Record<string, unknown>,
+		fallback: T
+	): Promise<T> {
+		try {
+			return (await chrome.runtime.sendMessage({ source, payload })) as T;
+		} catch (err) {
+			log(`${source} failed:`, err);
+			if (this.isExtensionContextInvalidated(err)) {
+				this.handleInvalidatedContext();
+			}
+			return fallback;
 		}
-		const allowToStart = await chrome.runtime.sendMessage({
-			source: ConnectWindowEnum.PollingSession,
-			payload: {
+	}
+
+	protected async allowToStart() {
+		if (!this.windowSession) return false;
+		const allowToStart = await this.sendTabMessage(
+			ConnectWindowEnum.PollingSession,
+			{
 				socketPort: this.windowSession.socketPort,
 				tabId: this.windowSession.tabId,
-				uuid: this.messageUuid
-			}
-		});
+				uuid: this.messageUuid,
+			},
+			false
+		);
 		log("Allow to start?", allowToStart);
 		return allowToStart;
 	}
 
 	protected async occupyTab(label = 'TASK RUNNING') {
 		setOccupied(true, label);
-		if (!this.windowSession) {
-			return false;
-		}
-		const occupy = await chrome.runtime.sendMessage({
-			source: ConnectWindowEnum.Occupied,
-			payload: {
+		if (!this.windowSession) return false;
+		return this.sendTabMessage(
+			ConnectWindowEnum.Occupied,
+			{
 				tabId: this.windowSession.tabId,
 				socketPort: this.windowSession.socketPort,
-				uuid: this.messageUuid
-			}
-		});
-
-		return occupy;
+				uuid: this.messageUuid,
+			},
+			false
+		);
 	}
 
 	protected async releaseTab() {
 		setOccupied(false);
-		if (!this.windowSession) {
-			return false;
-		}
-		const release = await chrome.runtime.sendMessage({
-			source: ConnectWindowEnum.Available,
-			payload: {
-				tabId: this.windowSession.tabId,
-				socketPort: this.windowSession.socketPort,
-			}
-		});
+		const prevSession = this.windowSession;
 		this.messageUuid = '';
-		return release;
+		if (!prevSession) return false;
+		return this.sendTabMessage(
+			ConnectWindowEnum.Available,
+			{
+				tabId: prevSession.tabId,
+				socketPort: prevSession.socketPort,
+			},
+			false
+		);
 	}
 }

@@ -153,17 +153,45 @@ export class <Provider>ContentApp extends ContentAppAbstract {
         }
     }
 
+    private findTurnCompletionMarker(responseEl: Element, lastNodeSelector: string): Element | null {
+        const allResponses = this.getAssistantTurnElements();
+        let node: Element | null = responseEl;
+
+        while (node && node !== document.body && node !== document.documentElement) {
+            let containedResponses = 0;
+            for (const resp of allResponses) {
+                if (node.contains(resp)) {
+                    containedResponses += 1;
+                    if (containedResponses > 1) return null;
+                }
+            }
+
+            try {
+                const markers = Array.from(node.querySelectorAll(lastNodeSelector));
+                const validMarker = markers.find((el) => !el.closest('[style*="display: none"]'));
+                if (validMarker) return validMarker;
+            } catch {
+                return null;
+            }
+
+            node = node.parentElement;
+        }
+
+        return null;
+    }
+
     isResponseComplete(): boolean {
-        const composingState = this.queryFirst('composingState');
-        if (composingState) return false;
+        if (this.queryFirst('composingState')) return false;
+
+        const lastResponse = this.getLastResponse();
+        if (!lastResponse) return false;
 
         const lastNodeSelector = this.getSelector('lastNode');
         if (!lastNodeSelector) {
             // Adjust if the provider lacks a dedicated completion marker inside the turn.
-            return Boolean(this.getLastResponse());
+            return true;
         }
-        const turnContainer = this.getLastResponse()?.parentElement?.parentElement;
-        return Boolean(turnContainer?.querySelector(lastNodeSelector));
+        return Boolean(this.findTurnCompletionMarker(lastResponse, lastNodeSelector));
     }
 
     async setMode(_mode: any): Promise<void> {
@@ -223,6 +251,69 @@ export class <Provider>ContentApp extends ContentAppAbstract {
                 ? computeSignatureSync(actualText)
                 : await this.promptStreamWorker.computeSignature(actualText);
         return sig.nonWsLength === expected.nonWsLength && sig.hash === expected.hash;
+    }
+
+    private countNonWhitespace(text: string): number {
+        let count = 0;
+        for (let i = 0; i < text.length; i++) {
+            const code = text.charCodeAt(i);
+            if (
+                code <= 32 ||
+                code === 160 ||
+                code === 8203 ||
+                code === 8232 ||
+                code === 8233 ||
+                code === 65279
+            ) {
+                continue;
+            }
+            count += 1;
+        }
+        return count;
+    }
+
+    private extractTailAnchor(text: string, maxChars = 48): string {
+        let out = '';
+        for (let i = text.length - 1; i >= 0 && out.length < maxChars; i--) {
+            const ch = text[i];
+            if (/[\p{L}\p{N}]/u.test(ch)) {
+                out = ch + out;
+            }
+        }
+        return out.toLowerCase();
+    }
+
+    private async matchesInsertedText(
+        actualText: string,
+        expectedSig: PromptTextSignature,
+        expectedText?: string
+    ): Promise<boolean> {
+        if (!actualText) return expectedSig.nonWsLength === 0;
+        if (expectedSig.nonWsLength === 0) return this.countNonWhitespace(actualText) === 0;
+
+        const actualNonWs = this.countNonWhitespace(actualText);
+        if (actualNonWs === expectedSig.nonWsLength) {
+            if (await this.sameSignature(actualText, expectedSig)) return true;
+        }
+
+        const minAccepted = Math.floor(expectedSig.nonWsLength * 0.85);
+        const maxAccepted = Math.ceil(expectedSig.nonWsLength * 1.05);
+        if (actualNonWs < minAccepted || actualNonWs > maxAccepted) return false;
+
+        if (expectedText) {
+            const expectedTail = this.extractTailAnchor(expectedText);
+            if (expectedTail.length >= 6) {
+                const actualTail = this.extractTailAnchor(actualText);
+                return actualTail.endsWith(expectedTail) || expectedTail.endsWith(actualTail);
+            }
+        }
+
+        return this.sameSignature(actualText, expectedSig);
+    }
+
+    private formatParsingProgress(index: number, total: number): string {
+        const pct = Math.min(99, Math.floor(((index + 1) / total) * 100));
+        return `PARSING INPUT ${pct}%`;
     }
 
     private appendLinesFragment(editorEl: HTMLElement, text: string): void {
@@ -331,7 +422,7 @@ export class <Provider>ContentApp extends ContentAppAbstract {
                 for (let i = 0; i < chunks.length; i++) {
                     this.extendTaskTimeout(120_000);
                     if (chunks.length > 2) {
-                        setOccupied(true, `PARSING INPUT ${Math.round(((i + 1) / chunks.length) * 100)}%`);
+                        setOccupied(true, this.formatParsingProgress(i, chunks.length));
                     }
                     editorEl.focus();
                     const ok = document.execCommand('insertText', false, chunks[i]);
@@ -345,8 +436,11 @@ export class <Provider>ContentApp extends ContentAppAbstract {
                 execWorked = false;
             }
         }
-        if (execWorked && (await this.sameSignature(this.readInputText(editorEl), expectedSig))) {
-            return;
+        if (execWorked) {
+            if (chunks.length > 2) setOccupied(true, 'VERIFYING INPUT...');
+            if (await this.matchesInsertedText(this.readInputText(editorEl), expectedSig, text)) {
+                return;
+            }
         }
 
         // Strategy 2: Streaming ClipboardEvent('paste')
@@ -357,7 +451,7 @@ export class <Provider>ContentApp extends ContentAppAbstract {
                 for (let i = 0; i < chunks.length; i++) {
                     this.extendTaskTimeout(120_000);
                     if (chunks.length > 2) {
-                        setOccupied(true, `PARSING INPUT ${Math.round(((i + 1) / chunks.length) * 100)}%`);
+                        setOccupied(true, this.formatParsingProgress(i, chunks.length));
                     }
                     editorEl.focus();
                     const dt = new DataTransfer();
@@ -379,8 +473,11 @@ export class <Provider>ContentApp extends ContentAppAbstract {
                 pasteWorked = false;
             }
         }
-        if (pasteWorked && (await this.sameSignature(this.readInputText(editorEl), expectedSig))) {
-            return;
+        if (pasteWorked) {
+            if (chunks.length > 2) setOccupied(true, 'VERIFYING INPUT...');
+            if (await this.matchesInsertedText(this.readInputText(editorEl), expectedSig, text)) {
+                return;
+            }
         }
 
         // Strategy 3: Time-sliced DocumentFragment insertion
@@ -391,7 +488,7 @@ export class <Provider>ContentApp extends ContentAppAbstract {
         for (let i = 0; i < chunks.length; i++) {
             this.extendTaskTimeout(120_000);
             if (chunks.length > 2) {
-                setOccupied(true, `PARSING INPUT ${Math.round(((i + 1) / chunks.length) * 100)}%`);
+                setOccupied(true, this.formatParsingProgress(i, chunks.length));
             }
             if (hasLayout && chunks[i].includes('\n')) {
                 this.appendLinesFragment(editorEl, chunks[i]);
@@ -400,6 +497,7 @@ export class <Provider>ContentApp extends ContentAppAbstract {
             }
             if (i + 1 < chunks.length) await this.yieldFrame();
         }
+        if (chunks.length > 2) setOccupied(true, 'VERIFYING INPUT...');
         this.dispatchInputEvent(editorEl, text.slice(0, 512));
     }
 
@@ -527,13 +625,15 @@ export class <Provider>ContentApp extends ContentAppAbstract {
 
             const currentText = this.readInputText(targetInput);
             const alreadyMatches =
-                submitAttempt > 0 && (await this.sameSignature(currentText, expectedSig));
+                submitAttempt > 0 && (await this.matchesInsertedText(currentText, expectedSig, text));
             if (!alreadyMatches) {
                 await this.clearAndSetInputText(targetInput, text, precomputed);
             } else {
                 targetInput.focus();
                 targetInput.dispatchEvent(new Event('input', { bubbles: true }));
             }
+
+            setOccupied(true, 'SUBMITTING...');
 
             const composerForm = targetInput.closest('form');
             let submitBtn: HTMLButtonElement | null = null;
@@ -637,6 +737,7 @@ export class <Provider>ContentApp extends ContentAppAbstract {
         previousLastResponseEl: Element | null = null,
         previousUserCount = 0
     ): void {
+        setOccupied(true, 'TASK RUNNING');
         let lastLen = 0;
         let handlingRecovery = false;
         let responseStarted = false;

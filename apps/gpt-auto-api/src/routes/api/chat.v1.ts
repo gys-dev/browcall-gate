@@ -4,6 +4,7 @@ import { CommuteEvent } from 'interfaces';
 import { getWebsocketServerInstance, TabTargetFilter } from '../../services/websocket';
 import { setupSSEResponse, writeSSEData, endSSEResponse, startSSEKeepAlive } from '../../utils/sse';
 import { validateChatCompletions } from '../../middlewares/validation';
+import { computeSafeStreamDelta } from '../../utils/stream-delta';
 import { sseRouter } from './sse.v1';
 import {
   stripAgentInitSystemPrompt,
@@ -143,7 +144,7 @@ chatRouter.post('/completions', validateChatCompletions, async (req: Request, re
   };
 
   let responseFinished = false;
-  let prevTextLen = 0;
+  let emittedText = '';
   const stopKeepAlive = stream ? startSSEKeepAlive(res) : null;
 
   const handleClientDisconnect = () => {
@@ -160,9 +161,9 @@ chatRouter.post('/completions', validateChatCompletions, async (req: Request, re
 
     try {
       const fullText = (response || '').trim();
-      const deltaText = fullText.slice(prevTextLen);
+      const { delta: deltaText, emitted } = computeSafeStreamDelta(emittedText, fullText);
       if (deltaText) {
-        prevTextLen = fullText.length;
+        emittedText = emitted;
       }
 
       let renderedContent: unknown;

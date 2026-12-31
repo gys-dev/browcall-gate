@@ -1,18 +1,16 @@
-import { log, sleep, cleanText } from "../../common/utils";
+import { log, sleep } from "../../common/utils";
 import { setOccupied } from "../../common/dom";
 import { Citation } from "../perplexity/interface";
 import { ContentAppAbstract } from "../content.abstract";
 import { Host, StartPayload } from '../../common/interface';
 import { DEFAULT_SELECTORS } from '../../common/selectors';
-import { DecoderMarkdown } from "../../common/html-decoder/decoder-markdown";
-import { DecoderPlain } from "../../common/html-decoder/decoder-plain";
-import { DecoderJson } from "../../common/html-decoder/decoder-json";
 import {
     createTrailingThrottle,
     readInputText,
     resolveEditableInput,
     submitAndVerify,
 } from "../common/dom-composer";
+import { decodeResponseElement } from '../shared/response-decoder';
 
 export class PerplexityContentApp extends ContentAppAbstract {
     readonly host = Host.PerplexityAI;
@@ -30,44 +28,13 @@ export class PerplexityContentApp extends ContentAppAbstract {
     async extractResponseText(): Promise<{ text: string; citations: Citation[] }> {
         const prose = this.getLastProseContainer();
         if (!prose) return { text: '', citations: [] };
-
-        const clone = prose.cloneNode(true) as HTMLElement;
-        const citations: Citation[] = [];
-
-        clone.querySelectorAll<HTMLAnchorElement>('a.citation').forEach(a => {
-            const href = a.getAttribute('href');
-            const label = a.getAttribute('aria-label') || undefined;
-
-            if (href && !citations.some(c => c.url === href)) {
-                citations.push({ url: href, label });
-            }
-
-            a.replaceWith(` [${citations.length}]`);
-        });
-
-        let decoded = '';
-        switch (this.outputFormat) {
-            case 'json':
-                decoded = await new DecoderJson().decode(clone);
-                break;
-            case 'plain':
-                decoded = await new DecoderPlain().decode(clone);
-                break;
-            case 'markdown':
-            default:
-                decoded = await new DecoderMarkdown().decode(clone);
-                break;
-        }
-
-        let fullText = decoded.trim();
-        if (citations.length) {
-            fullText += '\n\n--- References ---\n';
-            citations.forEach((c, i) => {
-                fullText += `[${i + 1}] ${c.label || c.url}\n    ${c.url}\n`;
-            });
-        }
-
-        return { text: cleanText(fullText.trim()), citations };
+        return decodeResponseElement(
+            prose,
+            this.outputFormat || 'markdown',
+            this.getSelector('ignoreClasses'),
+            true,
+            { host: this.host, profile: 'claude-code', extractCitations: true }
+        );
     }
 
     isResponseComplete(): boolean {

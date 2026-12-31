@@ -95,7 +95,7 @@ Adapt [provider-template.md](./examples/provider-template.md) and implement each
 3. **Prompt insertion & large-payload streaming**
    - Resolve the real editable target with `resolveEditableInput()` (handles `<textarea>`, `<input>`, and `[contenteditable="true"]` ancestors).
    - For payloads `<= 2_500` chars: clear & insert via `document.execCommand('insertText')` → fallback `ClipboardEvent('paste')` → fallback `textContent` / `DocumentFragment` `<p>` lines + `InputEvent('input')`, verifying with `sameNormalizedText()`.
-   - For payloads `> 2_500` chars: reuse `this.promptStreamWorker.prepareChunks(text, 2_500)` (or `payload.streamChunks` / `payload.streamSignature`), call `this.extendTaskTimeout(120_000)` per chunk, update `setOccupied(true, 'PARSING INPUT XX%')` when `chunks.length > 2`, yield frames via `yieldFrame()`, and verify integrity with `sameSignature()`. Use the same 3-tier fallback:
+   - For payloads `> 2_500` chars: reuse `this.promptStreamWorker.prepareChunks(text, 2_500)` (or `payload.streamChunks` / `payload.streamSignature`), call `this.extendTaskTimeout(120_000)` per chunk, clamp HUD progress to `99%` (`PARSING INPUT 0%..99%`) while inserting, transition to `VERIFYING INPUT...` after each loop, then `SUBMITTING...` before send-button polling, and back to `TASK RUNNING` upon entering `observeResponse()` so the badge never gets stuck at `100%`. Yield frames via `yieldFrame()` and verify with `matchesInsertedText()` (exact `sameSignature()` first, plus tail-anchor + ratio tolerance for rich-editor markdown normalization) using the 3-tier fallback:
      1. Streaming `execCommand('insertText')`
      2. Streaming chunked `ClipboardEvent('paste')`
      3. Time-sliced `DocumentFragment` insertion + final `InputEvent('input')`
@@ -111,7 +111,7 @@ Adapt [provider-template.md](./examples/provider-template.md) and implement each
    - Clone `getLastResponse()` and strip `ignoreClasses` with `removeIgnoredClasses()` before decoding — never mutate the live page DOM.
    - Decode using `DecoderMarkdown`, `DecoderPlain`, `DecoderJson` (from `../../common/html-decoder/`), and handle `image` via `agentBlockImage` if supported.
    - Return `{ text: '', citations: [] }` if no response element exists.
-   - `isResponseComplete()`: return `true` only when `!composingState` **and** the provider's completion marker (`lastNode` or equivalent) is present on the latest turn.
+   - `isResponseComplete()`: return `true` only when `!composingState` **and** the provider's completion marker (`lastNode` or equivalent) exists inside the latest turn's **single-response scope** (walk up `parentElement` from `getLastResponse()` and stop as soon as an ancestor holds `> 1` assistant responses — avoid brittle `parentElement.parentElement` depth assumptions).
 
 6. **Task loop & stabilized observer (`start` & `observeResponse`)**
    - Set `this.outputFormat = outputFormat || 'plain'`.

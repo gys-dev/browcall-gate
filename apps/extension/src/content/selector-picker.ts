@@ -1,4 +1,5 @@
 import { Host } from '../common/interface';
+import { encodeHtmlEntities } from '../common/html-decoder/html-codec';
 import {
     DEFAULT_SELECTORS,
     generateSelectorCandidates,
@@ -17,13 +18,7 @@ import {
 const PICKER_HOST_ID = 'browcall-selector-picker';
 const HIGHLIGHT_FLASH_ID = 'browcall-selector-flash';
 
-function escapeHtml(text: string): string {
-    return text
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
+const escapeHtml = encodeHtmlEntities;
 
 function formatSelectorInput(value: SelectorValue | undefined): string {
     if (!value) return '';

@@ -6,11 +6,25 @@ import { Host, StartPayload } from '../../common/interface';
 import { DEFAULT_SELECTORS } from '../../common/selectors';
 import {
     computeSignatureSync,
+    countNonWhitespace,
     PromptTextSignature,
 } from '../../common/workers/prompt-stream-worker';
-import { DecoderPlain } from '../../common/html-decoder/decoder-plain';
-import { DecoderMarkdown } from '../../common/html-decoder/decoder-markdown';
-import { DecoderJson } from '../../common/html-decoder/decoder-json';
+import {
+    appendLinesFragment,
+    clearEditableElement,
+    dispatchEnterKey,
+    dispatchInputEvent,
+    hasBrowserLayout,
+    isElementDisplayed,
+    isInsideHiddenPane,
+    pasteTextViaClipboard,
+    readInputText,
+    resolveEditableInput,
+    sameNormalizedText,
+    yieldFrame,
+} from '../shared/dom-input';
+import { decodeResponseElement, stripIgnoredElements } from '../shared/response-decoder';
+import { extractStableStreamingMarkdown } from '../shared/stream-prefix';
 import {
     buildCompactReloadPrompt,
     buildCurrentTaskUpdatePrompt,
@@ -126,48 +140,55 @@ export class OpenAIContentApp extends ContentAppAbstract {
     }
 
     removeIgnoredClasses(rootEl: Element): Element {
-        const ignoreSelector = this.getSelector('ignoreClasses');
-        if (!ignoreSelector) return rootEl;
-        const toRemoves = rootEl.querySelectorAll(ignoreSelector);
-        toRemoves.forEach((el) => el.remove());
-        return rootEl;
+        return stripIgnoredElements(rootEl, this.getSelector('ignoreClasses'));
     }
 
     async extractResponseText(): Promise<{ text: string; citations: any[] }> {
-        const responseEl = this.getLastResponse();
+        return decodeResponseElement(
+            this.getLastResponse(),
+            this.outputFormat,
+            this.getSelector('ignoreClasses'),
+            false,
+            { host: this.host, profile: 'claude-code' }
+        );
+    }
 
-        if (!responseEl) {
-            return { text: '', citations: [] };
+    private findTurnCompletionMarker(responseEl: Element, lastNodeSelector: string): Element | null {
+        const allResponses = this.getAssistantTurnElements();
+        let node: Element | null = responseEl;
+
+        while (node && node !== document.body && node !== document.documentElement) {
+            // Stop as soon as we step up into a shared container holding multiple assistant turns
+            // so a previous completed turn's action bar never falsely marks the current turn done.
+            let containedResponses = 0;
+            for (const resp of allResponses) {
+                if (node.contains(resp)) {
+                    containedResponses += 1;
+                    if (containedResponses > 1) {
+                        return null;
+                    }
+                }
+            }
+
+            try {
+                const markers = Array.from(node.querySelectorAll(lastNodeSelector));
+                const validMarker = markers.find(
+                    (el) =>
+                        !el.closest('[style*="display: none"]') &&
+                        !el.closest('[data-user-message-bubble="true"]') &&
+                        !el.closest('[data-message-author-role="user"]')
+                );
+                if (validMarker) {
+                    return validMarker;
+                }
+            } catch {
+                return null;
+            }
+
+            node = node.parentElement;
         }
 
-        const filteredEl = this.removeIgnoredClasses(responseEl?.cloneNode(true) as Element);
-        switch (this.outputFormat) {
-            case 'markdown': {
-                const markdownDecoder = new DecoderMarkdown();
-                const text = await markdownDecoder.decode(filteredEl);
-                return { text, citations: [] };
-            }
-            case 'plain': {
-                const plainDecoder = new DecoderPlain();
-                const text = await plainDecoder.decode(filteredEl);
-                return { text, citations: [] };
-            }
-            case 'json': {
-                const jsonDecoder = new DecoderJson();
-                log('Extracting JSON response from element:', filteredEl);
-                const text = await jsonDecoder.decode(filteredEl);
-                return { text, citations: [] };
-            }
-            case 'image': {
-                const imgEl = responseEl.querySelector('img') as HTMLImageElement;
-                const text = imgEl?.src || '';
-                return { text, citations: [] };
-            }
-            default: {
-                log('Unknown output format, defaulting to plain text:', this.outputFormat);
-                return { text: '', citations: [] };
-            }
-        }
+        return null;
     }
 
     isResponseComplete(): boolean {
@@ -248,13 +269,6 @@ export class OpenAIContentApp extends ContentAppAbstract {
         );
     }
 
-    private isInsideHiddenPane(el: Element | null): boolean {
-        if (!el) return true;
-        if (el.closest('[style*="display: none"]')) return true;
-        if (el instanceof HTMLElement && !this.isElementDisplayed(el)) return true;
-        return false;
-    }
-
     protected override queryFirst(keyOrSelectors: string | readonly string[]): Element | null {
         const list =
             typeof keyOrSelectors === 'string'
@@ -265,7 +279,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
             if (!selector) continue;
             try {
                 const matches = Array.from(document.querySelectorAll(selector));
-                const visible = matches.find((el) => !this.isInsideHiddenPane(el));
+                const visible = matches.find((el) => !isInsideHiddenPane(el));
                 if (visible) return visible;
                 if (matches[0] && !matches[0].closest('[style*="display: none"]')) {
                     return matches[0];
@@ -312,66 +326,6 @@ export class OpenAIContentApp extends ContentAppAbstract {
         return combined;
     }
 
-    private isElementDisplayed(el: Element | null): el is HTMLElement {
-        if (!el || !(el instanceof HTMLElement)) return false;
-        if (!el.isConnected || el.hidden) return false;
-        const style = typeof window !== 'undefined' && window.getComputedStyle ? window.getComputedStyle(el) : el.style;
-        if (style?.display === 'none' || style?.visibility === 'hidden' || style?.opacity === '0') {
-            return false;
-        }
-        // In real browser layouts (not layoutless jsdom), reject off-screen or 0-size elements
-        if (typeof document !== 'undefined' && document.body && document.body.getBoundingClientRect().width > 0) {
-            const rect = el.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private resolveEditableInput(inputEl: HTMLElement | null): HTMLElement | null {
-        if (!inputEl) return null;
-        if (inputEl instanceof HTMLTextAreaElement || inputEl instanceof HTMLInputElement) {
-            return inputEl;
-        }
-        return (inputEl.closest('[contenteditable="true"]') as HTMLElement | null) || inputEl;
-    }
-
-    private readInputText(inputEl: HTMLElement): string {
-        const target = this.resolveEditableInput(inputEl) || inputEl;
-        if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
-            return target.value || '';
-        }
-        return target.textContent || '';
-    }
-
-    private sameNormalizedText(a: string, b: string): boolean {
-        const norm = (s: string) => s.replace(/\s+/g, '');
-        return norm(a) === norm(b);
-    }
-
-    private yieldFrame(): Promise<void> {
-        if (typeof requestAnimationFrame === 'function') {
-            return new Promise<void>((resolve) => {
-                let settled = false;
-                const fallback = setTimeout(() => {
-                    if (!settled) {
-                        settled = true;
-                        resolve();
-                    }
-                }, 32);
-                requestAnimationFrame(() => {
-                    if (!settled) {
-                        settled = true;
-                        clearTimeout(fallback);
-                        resolve();
-                    }
-                });
-            });
-        }
-        return sleep(0);
-    }
-
     private async sameSignature(actualText: string, expected: PromptTextSignature): Promise<boolean> {
         const sig =
             actualText.length <= 16_384
@@ -380,24 +334,112 @@ export class OpenAIContentApp extends ContentAppAbstract {
         return sig.nonWsLength === expected.nonWsLength && sig.hash === expected.hash;
     }
 
-    private appendLinesFragment(editorEl: HTMLElement, text: string): void {
-        const fragment = document.createDocumentFragment();
-        const lines = text.split('\n');
-        for (let i = 0; i < lines.length; i++) {
-            const line = lines[i];
-            // Avoid trailing empty line created by a chunk ending in '\n'
-            if (i === lines.length - 1 && line === '' && text.endsWith('\n')) {
-                continue;
+    private extractTailAnchor(text: string, maxChars = 48): string {
+        let out = '';
+        for (let i = text.length - 1; i >= 0 && out.length < maxChars; i--) {
+            const ch = text[i];
+            if (/[\p{L}\p{N}]/u.test(ch)) {
+                out = ch + out;
             }
-            const p = document.createElement('p');
-            if (line.length > 0) {
-                p.textContent = line;
-            } else {
-                p.appendChild(document.createElement('br'));
-            }
-            fragment.appendChild(p);
         }
-        editorEl.appendChild(fragment);
+        return out.toLowerCase();
+    }
+
+    private async matchesInsertedText(
+        actualText: string,
+        expectedSig: PromptTextSignature,
+        expectedText?: string
+    ): Promise<boolean> {
+        if (!actualText) return expectedSig.nonWsLength === 0;
+        if (expectedSig.nonWsLength === 0) return countNonWhitespace(actualText) === 0;
+
+        const actualNonWs = countNonWhitespace(actualText);
+        if (actualNonWs === expectedSig.nonWsLength && (await this.sameSignature(actualText, expectedSig))) {
+            return true;
+        }
+
+        // Fail fast before touching the Web Worker if length is wildly off
+        if (
+            actualNonWs < Math.floor(expectedSig.nonWsLength * 0.85) ||
+            actualNonWs > Math.ceil(expectedSig.nonWsLength * 1.05)
+        ) {
+            return false;
+        }
+
+        // Accept rich-editor normalization (e.g., ProseMirror converting markdown syntax or smart quotes)
+        // only when the alphanumeric tail matches so dropped trailing chunks still fall back.
+        if (expectedText) {
+            const expectedTail = this.extractTailAnchor(expectedText);
+            if (expectedTail.length >= 6) {
+                const actualTail = this.extractTailAnchor(actualText);
+                return actualTail.endsWith(expectedTail) || expectedTail.endsWith(actualTail);
+            }
+        }
+
+        return this.sameSignature(actualText, expectedSig);
+    }
+
+    private formatParsingProgress(index: number, total: number): string {
+        const pct = Math.min(99, Math.floor(((index + 1) / total) * 100));
+        return `PARSING INPUT ${pct}%`;
+    }
+
+    private async streamChunksIntoEditor(
+        editorEl: HTMLElement,
+        chunks: string[],
+        insertChunk: (chunk: string, index: number) => boolean,
+        checkFirstChunk = true
+    ): Promise<boolean> {
+        if (chunks.length === 0) return false;
+        try {
+            for (let i = 0; i < chunks.length; i++) {
+                this.extendTaskTimeout(120_000);
+                if (chunks.length > 2) {
+                    setOccupied(true, this.formatParsingProgress(i, chunks.length));
+                }
+                editorEl.focus();
+                const ok = insertChunk(chunks[i], i);
+                if (checkFirstChunk && i === 0 && !(ok && readInputText(editorEl).trim().length > 0)) {
+                    return false;
+                }
+                if (i + 1 < chunks.length) {
+                    await yieldFrame();
+                }
+            }
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    private insertShortText(editorEl: HTMLElement, text: string): void {
+        if (typeof document.execCommand === 'function') {
+            try {
+                clearEditableElement(editorEl);
+                if (document.execCommand('insertText', false, text) && sameNormalizedText(readInputText(editorEl), text)) {
+                    return;
+                }
+            } catch {
+                // fallback to clipboard paste
+            }
+        }
+
+        try {
+            editorEl.textContent = '';
+            if (pasteTextViaClipboard(editorEl, text) && sameNormalizedText(readInputText(editorEl), text)) {
+                return;
+            }
+        } catch {
+            // fallback to direct DOM assignment
+        }
+
+        editorEl.textContent = '';
+        if (hasBrowserLayout() && text.includes('\n')) {
+            appendLinesFragment(editorEl, text);
+        } else {
+            editorEl.textContent = text;
+        }
+        dispatchInputEvent(editorEl, text);
     }
 
     private async clearAndSetInputText(
@@ -405,11 +447,10 @@ export class OpenAIContentApp extends ContentAppAbstract {
         text: string,
         precomputed?: { chunks?: string[]; signature?: PromptTextSignature }
     ): Promise<void> {
-        const editorEl = this.resolveEditableInput(inputEl) || inputEl;
+        const editorEl = resolveEditableInput(inputEl) || inputEl;
         editorEl.focus();
 
         if (editorEl instanceof HTMLTextAreaElement || editorEl instanceof HTMLInputElement) {
-            editorEl.value = '';
             editorEl.value = text;
             editorEl.dispatchEvent(new Event('input', { bubbles: true }));
             editorEl.dispatchEvent(new Event('change', { bubbles: true }));
@@ -418,197 +459,64 @@ export class OpenAIContentApp extends ContentAppAbstract {
 
         const STREAM_SLICE_THRESHOLD = 2_500;
         if (text.length <= STREAM_SLICE_THRESHOLD) {
-            let inserted = false;
-            try {
-                if (typeof document.execCommand === 'function') {
-                    const selection = window.getSelection?.();
-                    const range = document.createRange();
-                    range.selectNodeContents(editorEl);
-                    selection?.removeAllRanges();
-                    selection?.addRange(range);
-                    document.execCommand('delete', false);
-                    if (this.readInputText(editorEl).trim().length > 0) {
-                        editorEl.textContent = '';
-                    }
-                    inserted = document.execCommand('insertText', false, text);
-                }
-            } catch {
-                inserted = false;
-            }
-
-            if (inserted && this.sameNormalizedText(this.readInputText(editorEl), text)) {
-                return;
-            }
-
-            try {
-                if (typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
-                    const dt = new DataTransfer();
-                    dt.setData('text/plain', text);
-                    editorEl.textContent = '';
-                    const pasteEv = new ClipboardEvent('paste', {
-                        bubbles: true,
-                        cancelable: true,
-                        clipboardData: dt,
-                    });
-                    editorEl.dispatchEvent(pasteEv);
-                    if (this.sameNormalizedText(this.readInputText(editorEl), text)) {
-                        return;
-                    }
-                }
-            } catch {
-                // ignore ClipboardEvent failures
-            }
-
-            const hasLayout =
-                typeof document !== 'undefined' &&
-                Boolean(document.body && document.body.getBoundingClientRect().width > 0);
-            editorEl.textContent = '';
-            if (hasLayout && text.includes('\n')) {
-                this.appendLinesFragment(editorEl, text);
-            } else {
-                editorEl.textContent = text;
-            }
-
-            try {
-                editorEl.dispatchEvent(
-                    new InputEvent('input', {
-                        bubbles: true,
-                        inputType: 'insertText',
-                        data: text,
-                    })
-                );
-            } catch {
-                editorEl.dispatchEvent(new Event('input', { bubbles: true }));
-            }
+            this.insertShortText(editorEl, text);
             return;
         }
 
         // Large payload path: prepare chunks & signature in Web Worker, then stream into DOM across frames
-        const prepared =
+        const { chunks, signature: expectedSig } =
             precomputed?.chunks?.length && precomputed?.signature
                 ? { chunks: precomputed.chunks, signature: precomputed.signature }
                 : await this.promptStreamWorker.prepareChunks(text, STREAM_SLICE_THRESHOLD);
 
-        const chunks = prepared.chunks;
-        const expectedSig = prepared.signature;
+        clearEditableElement(editorEl);
 
-        // Clear editor once cleanly
-        try {
-            if (typeof document.execCommand === 'function') {
-                const selection = window.getSelection?.();
-                const range = document.createRange();
-                range.selectNodeContents(editorEl);
-                selection?.removeAllRanges();
-                selection?.addRange(range);
-                document.execCommand('delete', false);
-            }
-        } catch {
-            // ignore
-        }
-        if (this.readInputText(editorEl).trim().length > 0) {
-            editorEl.textContent = '';
-        }
+        const verify = async (): Promise<boolean> => {
+            if (chunks.length > 2) setOccupied(true, 'VERIFYING INPUT...');
+            return this.matchesInsertedText(readInputText(editorEl), expectedSig, text);
+        };
 
         // Strategy 1: Streaming execCommand('insertText') chunk-by-chunk with frame yields
-        let execWorked = false;
-        if (typeof document.execCommand === 'function' && chunks.length > 0) {
-            try {
-                for (let i = 0; i < chunks.length; i++) {
-                    this.extendTaskTimeout(120_000);
-                    if (chunks.length > 2) {
-                        const pct = Math.round(((i + 1) / chunks.length) * 100);
-                        setOccupied(true, `PARSING INPUT ${pct}%`);
-                    }
-                    editorEl.focus();
-                    const ok = document.execCommand('insertText', false, chunks[i]);
-                    if (i === 0) {
-                        execWorked = Boolean(ok && this.readInputText(editorEl).trim().length > 0);
-                        if (!execWorked) break;
-                    }
-                    if (i + 1 < chunks.length) {
-                        await this.yieldFrame();
-                    }
-                }
-            } catch {
-                execWorked = false;
-            }
-        }
-
-        if (execWorked && (await this.sameSignature(this.readInputText(editorEl), expectedSig))) {
+        if (
+            typeof document.execCommand === 'function' &&
+            (await this.streamChunksIntoEditor(editorEl, chunks, (chunk) =>
+                document.execCommand('insertText', false, chunk)
+            )) &&
+            (await verify())
+        ) {
             return;
         }
 
         // Strategy 2: Streaming chunked paste via ClipboardEvent
-        let pasteWorked = false;
-        if (typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined' && chunks.length > 0) {
-            try {
-                editorEl.textContent = '';
-                for (let i = 0; i < chunks.length; i++) {
-                    this.extendTaskTimeout(120_000);
-                    if (chunks.length > 2) {
-                        const pct = Math.round(((i + 1) / chunks.length) * 100);
-                        setOccupied(true, `PARSING INPUT ${pct}%`);
-                    }
-                    editorEl.focus();
-                    const dt = new DataTransfer();
-                    dt.setData('text/plain', chunks[i]);
-                    editorEl.dispatchEvent(
-                        new ClipboardEvent('paste', {
-                            bubbles: true,
-                            cancelable: true,
-                            clipboardData: dt,
-                        })
-                    );
-                    if (i === 0) {
-                        pasteWorked = this.readInputText(editorEl).trim().length > 0;
-                        if (!pasteWorked) break;
-                    }
-                    if (i + 1 < chunks.length) {
-                        await this.yieldFrame();
-                    }
-                }
-            } catch {
-                pasteWorked = false;
+        if (typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
+            editorEl.textContent = '';
+            const pasted = await this.streamChunksIntoEditor(editorEl, chunks, (chunk) =>
+                pasteTextViaClipboard(editorEl, chunk)
+            );
+            if (pasted && (await verify())) {
+                return;
             }
-        }
-
-        if (pasteWorked && (await this.sameSignature(this.readInputText(editorEl), expectedSig))) {
-            return;
         }
 
         // Strategy 3: Time-sliced DocumentFragment <p> batch insertion with single final input dispatch
-        const hasLayout =
-            typeof document !== 'undefined' &&
-            Boolean(document.body && document.body.getBoundingClientRect().width > 0);
+        const hasLayout = hasBrowserLayout();
         editorEl.textContent = '';
-        for (let i = 0; i < chunks.length; i++) {
-            this.extendTaskTimeout(120_000);
-            if (chunks.length > 2) {
-                const pct = Math.round(((i + 1) / chunks.length) * 100);
-                setOccupied(true, `PARSING INPUT ${pct}%`);
-            }
-            if (hasLayout && chunks[i].includes('\n')) {
-                this.appendLinesFragment(editorEl, chunks[i]);
-            } else {
-                const spanOrText = document.createTextNode(chunks[i]);
-                editorEl.appendChild(spanOrText);
-            }
-            if (i + 1 < chunks.length) {
-                await this.yieldFrame();
-            }
-        }
+        await this.streamChunksIntoEditor(
+            editorEl,
+            chunks,
+            (chunk) => {
+                if (hasLayout && chunk.includes('\n')) {
+                    appendLinesFragment(editorEl, chunk);
+                } else {
+                    editorEl.appendChild(document.createTextNode(chunk));
+                }
+                return true;
+            },
+            false
+        );
 
-        try {
-            editorEl.dispatchEvent(
-                new InputEvent('input', {
-                    bubbles: true,
-                    inputType: 'insertText',
-                    data: text.slice(0, 512),
-                })
-            );
-        } catch {
-            editorEl.dispatchEvent(new Event('input', { bubbles: true }));
-        }
+        if (chunks.length > 2) setOccupied(true, 'VERIFYING INPUT...');
+        dispatchInputEvent(editorEl, text.slice(0, 512));
     }
 
     private findEnabledSendButton(scopeRoot?: Element | null): HTMLButtonElement | null {
@@ -620,7 +528,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
                     (btn) => !btn.closest('[style*="display: none"]')
                 );
                 const enabledVisible = matches.find(
-                    (btn) => !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && this.isElementDisplayed(btn)
+                    (btn) => !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && isElementDisplayed(btn)
                 );
                 if (enabledVisible) return enabledVisible;
                 const enabledAny = matches.find(
@@ -638,7 +546,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
         text: string,
         precomputed?: { chunks?: string[]; signature?: PromptTextSignature }
     ): Promise<boolean> {
-        const inputEl = this.resolveEditableInput(
+        const inputEl = resolveEditableInput(
             (this.queryFirst('input') || this.queryFirst('inputP')) as HTMLElement | null
         );
         if (!inputEl) {
@@ -659,10 +567,10 @@ export class OpenAIContentApp extends ContentAppAbstract {
                 : await this.promptStreamWorker.computeSignature(text));
 
         const hasSubmittedSignal = () => {
-            const currentInput = this.resolveEditableInput(
+            const currentInput = resolveEditableInput(
                 (this.queryFirst('input') || this.queryFirst('inputP')) as HTMLElement | null
             );
-            const inputCleared = Boolean(currentInput && this.readInputText(currentInput).trim().length === 0);
+            const inputCleared = Boolean(currentInput && readInputText(currentInput).trim().length === 0);
             const streaming = Boolean(this.queryFirst('composingState'));
             const newAssistant = this.getAssistantTurnElements().length > initialAssistantCount;
             const newUser = this.queryAll('userMessage').length > initialUserCount;
@@ -671,18 +579,20 @@ export class OpenAIContentApp extends ContentAppAbstract {
 
         for (let submitAttempt = 0; submitAttempt < 3; submitAttempt++) {
             const rawInput = (this.queryFirst('input') || this.queryFirst('inputP')) as HTMLElement | null;
-            const targetInput = this.resolveEditableInput(rawInput);
+            const targetInput = resolveEditableInput(rawInput);
             if (!targetInput) return false;
 
-            const currentText = this.readInputText(targetInput);
+            const currentText = readInputText(targetInput);
             const alreadyMatches =
-                submitAttempt > 0 && (await this.sameSignature(currentText, expectedSig));
+                submitAttempt > 0 && (await this.matchesInsertedText(currentText, expectedSig, text));
             if (!alreadyMatches) {
                 await this.clearAndSetInputText(targetInput, text, precomputed);
             } else {
                 targetInput.focus();
                 targetInput.dispatchEvent(new Event('input', { bubbles: true }));
             }
+
+            setOccupied(true, 'SUBMITTING...');
 
             // Wait for React/ProseMirror composer to enable the Send button within the same form
             const composerForm = targetInput.closest('form');
@@ -698,27 +608,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
             if (submitBtn) {
                 submitBtn.click();
             } else {
-                targetInput.focus();
-                targetInput.dispatchEvent(
-                    new KeyboardEvent('keydown', {
-                        key: 'Enter',
-                        code: 'Enter',
-                        keyCode: 13,
-                        which: 13,
-                        bubbles: true,
-                        cancelable: true,
-                    })
-                );
-                targetInput.dispatchEvent(
-                    new KeyboardEvent('keyup', {
-                        key: 'Enter',
-                        code: 'Enter',
-                        keyCode: 13,
-                        which: 13,
-                        bubbles: true,
-                        cancelable: true,
-                    })
-                );
+                dispatchEnterKey(targetInput, true);
             }
 
             // Verify submission actually cleared the composer or started a turn
@@ -731,23 +621,13 @@ export class OpenAIContentApp extends ContentAppAbstract {
             }
 
             // Re-try Enter only if text is still sitting in the composer
-            const stillInBox = this.readInputText(targetInput).trim().length > 0;
+            const stillInBox = readInputText(targetInput).trim().length > 0;
             if (!stillInBox) {
                 return true;
             }
 
             if (submitBtn) {
-                targetInput.focus();
-                targetInput.dispatchEvent(
-                    new KeyboardEvent('keydown', {
-                        key: 'Enter',
-                        code: 'Enter',
-                        keyCode: 13,
-                        which: 13,
-                        bubbles: true,
-                        cancelable: true,
-                    })
-                );
+                dispatchEnterKey(targetInput);
                 await sleep(300);
                 if (hasSubmittedSignal()) {
                     return true;
@@ -1162,7 +1042,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
                 // ignore invalid selector
             }
         }
-        const visible = matches.find((el) => this.isElementDisplayed(el));
+        const visible = matches.find((el) => isElementDisplayed(el));
         return visible || matches[0] || null;
     }
 
@@ -1223,7 +1103,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
         const sidebarToggle = document.querySelector<HTMLElement>(
             '[data-testid="open-sidebar-button"], button[aria-label*="Open sidebar" i]'
         );
-        if (sidebarToggle && this.isElementDisplayed(sidebarToggle)) {
+        if (sidebarToggle && isElementDisplayed(sidebarToggle)) {
             sidebarToggle.click();
             await sleep(300);
             const afterToggleCandidate = this.findNewChatCandidate();
@@ -1689,13 +1569,34 @@ export class OpenAIContentApp extends ContentAppAbstract {
         previousLastResponseEl: Element | null = null,
         previousUserCount = 0
     ) {
+        setOccupied(true, 'TASK RUNNING');
         let lastLen = 0;
+        let lastEmittedText = '';
         let handlingRecovery = false;
         let responseStarted = false;
         let hasNewTurn = false;
         let completionPending = false;
         let completed = false;
         this.observer?.disconnect();
+
+        const emitStreamingAnswer = (rawText: string) => {
+            if (!rawText) return;
+            const candidate =
+                this.outputFormat === 'markdown'
+                    ? extractStableStreamingMarkdown(rawText)
+                    : rawText;
+            if (!candidate) return;
+            if (candidate.length > lastEmittedText.length && candidate.startsWith(lastEmittedText)) {
+                lastEmittedText = candidate;
+                this.send({
+                    type: 'answer',
+                    data: {
+                        text: candidate,
+                        complete: false,
+                    },
+                });
+            }
+        };
 
         let reachWatchdog: ReturnType<typeof setTimeout> | undefined;
         let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -1838,13 +1739,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
                 responseStarted = true;
                 this.extendTaskTimeout(120_000);
                 lastLen = data.text.length;
-                this.send({
-                    type: 'answer',
-                    data: {
-                        text: data.text,
-                        complete: false,
-                    },
-                });
+                emitStreamingAnswer(data.text);
             }
 
             if (!completionPending && this.isResponseComplete()) {
@@ -1865,13 +1760,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
                 if (midData.text.length > snapshotLen) {
                     lastLen = midData.text.length;
                     this.extendTaskTimeout(120_000);
-                    this.send({
-                        type: 'answer',
-                        data: {
-                            text: midData.text,
-                            complete: false,
-                        },
-                    });
+                    emitStreamingAnswer(midData.text);
                     completionPending = false;
                     return;
                 }
@@ -1891,13 +1780,7 @@ export class OpenAIContentApp extends ContentAppAbstract {
                 if (finalData.text.length > midData.text.length) {
                     lastLen = finalData.text.length;
                     this.extendTaskTimeout(120_000);
-                    this.send({
-                        type: 'answer',
-                        data: {
-                            text: finalData.text,
-                            complete: false,
-                        },
-                    });
+                    emitStreamingAnswer(finalData.text);
                     completionPending = false;
                     return;
                 }
@@ -1928,9 +1811,5 @@ export class OpenAIContentApp extends ContentAppAbstract {
             void evaluate();
         });
         void evaluate();
-    }
-
-    protected connect() {
-        super.connect();
     }
 }
