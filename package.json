@@ -18,6 +18,7 @@
     "test": "nx test gpt-auto-api",
     "build-extension-react": "nx build-all extension",
     "build-fe": "yarn build-extension-react",
+    "package:extension:crx": "yarn build-extension-react && node scripts/package-extension-crx.js",
     "watch-extension-build": "nodemon --exec 'yarn build-extension-react' --watch apps/extension/src --ext ts,tsx,js,jsx,html,css,json",
     "build-n8n-node": "cd packages/n8n-nodes-browcall-gate && yarn build",
     "add-n8n-node": "yarn build-n8n-node && bash ./scripts/n8n-nodes-browcall-gate.sh",
